@@ -22,7 +22,7 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 
 | 項目 | 現況 |
 |---|---|
-| 測試 | **239 passed + 9 skipped**（本機缺 opencc 部分；`python -m pytest tests -q`；唯一失敗為 vault 檔案權限位的 Windows 環境差異，與改動無關。含 `test_assignments`／`test_case_scope`／`test_page_consistency`／`test_storage_projection`／`test_migration`／`test_receipt`，以及默認 skip 的真實瀏覽器 `test_browser_e2e.py`） |
+| 測試 | **241 passed + 9 skipped**（本機缺 opencc 部分；`python -m pytest tests -q`；唯一失敗為 vault 檔案權限位的 Windows 環境差異，與改動無關。含 `test_assignments`／`test_case_scope`／`test_page_consistency`／`test_storage_projection`／`test_migration`／`test_receipt`，以及默認 skip 的真實瀏覽器 `test_browser_e2e.py`） |
 | 語言檢查 | 通過（OpenCC `s2hk` 警告模式；`data/demo` 舊簡體輸入已豁免；本輪新增檔案只觸發「查閱→查閲」同類誤判） |
 | Web 冒煙 | `/`、`app.js`、`styles.css`、`/api/program`、`/api/regions`、`/api/cases` 全 200 |
 | 兩線整合 | **已完成**：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
@@ -124,7 +124,7 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 7. **評審獨立性三閘（P1-04）**：① 評審只可經 `POST /scores` 提交**本人**那一行（服務端綁定 `reviewer_id`，未指派/未申報/已迴避一律 422）；② 申報利益衝突即迴避並**移除其已有評分**（審計留痕），活躍指派不足 `min_reviewers` 時個案回到待指派、須經辦替補；③ **盲評投影** `_blind()`：reviewer 角色在簽發前不見他人評分/加權總分/分歧，簽發後解除。批量 `PUT /scores` 保留為本機演示（遠端模式本就綁定身份）與 admin 更正通道。改評分相關代碼時，這三閘與 `tests/test_assignments.py` 必須同步守住。
 8. **個案級授權與跨頁狀態一致（2026-11-23）**：評審角色的列表/詳情/評審包/可追溯/管理報告都以「本人被指派且未迴避」為前提（列表 `total` 為過濾後數；已迴避者立即失去讀取權），經辦/主管/財務/admin 維持機構內部讀取範圍。**遠端模式**評審的批量 `PUT /scores` 改走身份綁定單行 upsert（admin 例外），令三閘不可被批量覆寫繞過。批次發現（重複/離羣）改按**計劃全集**以 SQLite JSON 投影（`CaseStore.briefs`）計算，JSON1 缺失時退回載入過濾；任何一頁、詳情與評審包對同一案的 `status`/`holds` 必須相同（列表項已回傳 `holds` 供測試與隊列核對）——寫分頁測試時不得再以「只掃當前頁」為前提。評審見到的跨個案批次發現會把其他申請編號遮蔽為「另一宗申請」（詳情、評審包 `findings.json` 與可追溯依據卡共用 `workspace.mask_foreign_app_ids()`，替換按編號長度由長到短，避免 APP-1／APP-10 前綴互切；**遮罩與簽發狀態無關**——簽發只解除分數盲評，他案編號仍不可見）；`/traceability` 的確定性評分在簽發前只採本人評分行，簽發後才解盲。本機演示模式的批量評分仍可寫入（既有示範/測試依賴），但**回應已走盲評投影**。前端按角色顯示可執行操作：批次評分＝admin、人工覆核＝operator/admin、批核＝approver/admin（與服務端角色守衛一致，避免一按即 403）。
 9. **簽發 UI 與解盲時點**：評審在簽發前只見到自己的評分；簽發後列表、詳情、評審包與前端視圖一併解盲（前端 `reviewView` 以 `final` 切換視圖）。「簽發要求」面板只作提示（最低人數/已指派未迴避/已提交評分），服務端 holds 才是硬閘，不得據此放寬後端檢查。
-10. **收件回執與計劃時區（P0-05）**：回執編號由「收件日期＋內容摘要」決定（同一份申請重送得到同一編號），與 `intake` 一同入庫；截止判定一律用 `Program.timezone` 換算的當地日期（`timezone.local_date`），主機時區不再參與。回執文字只對申請人自填欄位（名稱／項目名）去識別化，結構化欄位（回執編號等）原樣輸出——整份過輸出閘門會把 8 位日期誤判成電話號碼而破壞回執編號。新增計劃請填 `timezone`（IANA，預設 Asia/Hong_Kong），非法時區在載入時即被拒絕。
+10. **收件回執與計劃時區（P0-05）**：回執編號由「**計劃時區的收件日期**＋內容摘要」決定（同一份申請重送得到同一編號；日期段必須與回執宣示的 `received_local_date` 一致），與 `intake` 一同入庫；截止判定一律用 `Program.timezone` 換算的當地日期（`timezone.local_date`），主機時區不再參與。`rule_version` **排除預設時區 Asia/Hong_Kong**：否則新增 timezone 欄位會令所有既有計劃一夕變成「規則已更新」（連已登記覆核都失效）；非預設時區仍會改變版本（那確實改變截止政策）。計劃配置被移除後，回執與截止判定退回 `program_snapshot`（`Workspace._snapshot_program`）。回執文字只對申請人自填欄位（名稱／項目名）去識別化，結構化欄位（回執編號等）原樣輸出——整份過輸出閘門會把 8 位日期誤判成電話號碼而破壞回執編號。新增計劃請填 `timezone`（IANA，預設 Asia/Hong_Kong），非法時區在載入時即被拒絕。
 
 ---
 
@@ -142,7 +142,7 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 **提交規範**：commit 用繁體中文補英文前綴（`feat:`/`fix:`/`docs:`）；**禁止提交** `.env`、任何本地 DB（`output/` 已被忽略）、任何真實機構資料；改 `Program`/`check.py`/`review.py` 必須附全套測試與語言檢查結果。**推送前必先 `git fetch origin` 確認遠端 SHA**（見 §2 第 5 點教訓）；git 的 GnuTLS 後推送不穩時改用 GitHub Git Data API。`main` 已打 `v1.0.0`/`v1.1.0` tag——正式版本變更走 PR + 新 tag，不急於升版。
 
 **PR 檢查清單**：
-- [ ] `python -m pytest tests -q` 239 passed + 9 skipped（1 個 Windows 權限位失敗為已知環境差異）
+- [ ] `python -m pytest tests -q` 241 passed + 9 skipped（1 個 Windows 權限位失敗為已知環境差異）
 - [ ] `node --check web/app.js` 通過；涉及界面者另跑 `GRANTFLOW_E2E=1 python -m pytest tests/test_browser_e2e.py -q`
 - [ ] `scripts/check_language.py` 通過/無新增警告
 - [ ] CLI 煙測 + Web 冒煙各跑一次
@@ -164,7 +164,7 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 9. **本機演示模式的批量評分通道仍可寫入任意個案**：`PUT /scores` 只在 loopback 演示模式保留舊寫入行為（回應已盲評）；遠端模式強制身份綁定單行 upsert 與三閘。機構部署一律使用遠端模式。
 10. **盲評未過濾審計事件**：簽發前評審仍可在審計時間軸看到其他評審的姓名與「已提交評分」事件（不含分數）。若要更嚴格的盲評，需按角色過濾 audit 事件。
 11. **列表項已回傳 `holds`**（機構內部與評審皆可見；不含分數）。如日後要對評審隱藏阻塞集合，需在 `_blind` 另行投影並補測試。
-12. **收件回執尚未投遞或自助查詢**：回執目前只在工作台內查閱／下載（需登入且受個案級授權），未做郵件/短信投遞、退信隊列或申請人自助查詢（P1-01/P1-02）；正式收件渠道連接器亦未接駁。
+12. **收件回執尚未投遞或自助查詢**：回執目前只在工作台內查閱／下載（需登入且受個案級授權），未做郵件/短信投遞、退信隊列或申請人自助查詢（P1-01/P1-02）；正式收件渠道連接器亦未接駁。**刻意不提供免登入按回執編號查詢**——回執編號由內容摘要推導、可被知道原文者重算；若日後要做對外驗證，必須用「回執編號＋申請編號＋登記電郵」三重比對＋限流，並為回執編號加唯一索引（現為 32-bit 截斷）。
 
 ---
 
@@ -226,7 +226,7 @@ configs/campus_pilot.yaml     校園試點計劃（第二套規則）
 configs/regions/*.yaml        15 地區配置
 web/                  前端（app.js/index.html/styles.css）
 scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填）
-tests/                239 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration/test_receipt；test_browser_e2e 默認 skip）
+tests/                241 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration/test_receipt；test_browser_e2e 默認 skip）
 docs/                 architecture.md / deployment.md / proposal-outline.md / RELEASE_NOTES_v1.0~v1.1
 Dockerfile / docker-compose.yml  非 root 容器、/data 持久卷、健康檢查
 deploy/               fly.toml / render.yaml 雲端部署範例
@@ -236,7 +236,7 @@ deploy/               fly.toml / render.yaml 雲端部署範例
 
 ## 10. 接手第一天建議
 
-1. `git switch main && git pull` → `python -m pytest tests -q`（應 239 passed + 9 skipped；vault 權限位 1 項為 Windows 已知差異）；異地啟動見 `docs/deployment.md`。
+1. `git switch main && git pull` → `python -m pytest tests -q`（應 241 passed + 9 skipped；vault 權限位 1 項為 Windows 已知差異）；異地啟動見 `docs/deployment.md`。
 2. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
 3. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。
 4. 讀 [全面審評與改進清單](<C:/Users/25345/Documents/New project/GrantFlow_全面审评与改进清单.md>) 的 P0 表，認領剩餘的人工項（OIDC/SSO、環境分離、備份演練）或 P0-08 遷移腳本。

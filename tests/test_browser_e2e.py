@@ -54,6 +54,8 @@ REVIEWERS = (
 )
 CRITERIA_MAX = {"創新性": 30, "可行性": 30, "團隊能力": 20, "社會價值": 20}
 MIN_REVIEWERS = 2  # configs/program_demo.yaml
+# P0-05 收件回執編號：GF-YYYYMMDD-<8 位大寫十六進位>（舊個案才是 LEGACY-…）
+RECEIPT_ID = re.compile(r"GF-\d{8}-[A-F0-9]{8}")
 
 
 def _playwright_api():
@@ -203,6 +205,28 @@ def _expect_signoff_requirement(page, expect, badge_text: str | None = None) -> 
         expect(panel.get_by_text(badge_text, exact=True)).to_be_visible()
 
 
+def _pair_value(panel, expect, label: str):
+    """pairs() 產生的 dt/dd 配對：取指定標籤右邊的使用者可見值。"""
+    term = panel.get_by_text(label, exact=True)
+    expect(term).to_be_visible()
+    return term.locator("xpath=following-sibling::dd[1]")
+
+
+def _download_receipt(page, expect, workdir: Path, receipt_id: str, label: str) -> None:
+    """按「下載回執」取得真實 HTTP 附件，檢查檔名與內容（回執不代表受理）。"""
+    target = workdir / f"receipt-{label}.txt"
+    with page.expect_download() as downloading:
+        page.get_by_role("link", name="下載回執").click()
+    download = downloading.value
+    assert download.suggested_filename.endswith(".txt"), download.suggested_filename
+    assert download.suggested_filename == f"{receipt_id}.txt", download.suggested_filename
+    download.save_as(str(target))
+    body = target.read_text(encoding="utf-8")
+    assert receipt_id in body, body[:400]
+    assert "不代表受理" in body, body[:400]
+    print(f"[e2e] 已下載回執（{label}）：{target}（{len(body)} 字元）")
+
+
 def _assign_reviewer(page, expect, reviewer: dict) -> None:
     """經辦在「評審與批核」以指派表單指派一名評審。"""
     page.get_by_role("button", name="指派評審").click()
@@ -295,9 +319,24 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
         expect(register).to_contain_text(APP_ID)
         expect(register).to_contain_text(CASE_TITLE)
 
-        # 2. operator：開啟個案 → 評審與批核 → 指派兩名評審
+        # 2. operator：開啟個案 → 概覽「申請內容」的收件回執（P0-05）→ 下載回執
         _open_demo_case(operator, expect)
         expect(operator.get_by_text("待人工覆核").first).to_be_visible()
+        overview = _panel_by_heading(operator, expect, "申請內容")
+        receipt_cell = _pair_value(overview, expect, "回執編號")
+        expect(receipt_cell).to_have_text(RECEIPT_ID)  # 臨時 DB 新種子應為 GF-…，不是 LEGACY-…
+        receipt_id = receipt_cell.inner_text().strip()
+        received_cell = _pair_value(overview, expect, "收件時間（計劃時區）")
+        expect(received_cell).to_have_text(re.compile(
+            r"\d{4}年\d{1,2}月\d{1,2}日\s*(?:上午|下午)?\d{1,2}:\d{2}（Asia/Hong_Kong）"))
+        deadline_cell = _pair_value(overview, expect, "截止判定")
+        expect(deadline_cell).to_have_text(re.compile(
+            r"(?:截止前收到|已過截止日|無法判定收件日期|計劃未設定截止日)"
+            r"（截止 \d{4}-\d{2}-\d{2}，Asia/Hong_Kong）"))
+        _download_receipt(operator, expect, live_server["workdir"], receipt_id, "operator")
+        _save_screenshot(operator, "operator-receipt-overview")
+
+        # 3. operator：「評審與批核」→ 指派兩名評審
         _open_review_tab(operator, expect)
         expect(operator.get_by_text("評審指派與利益申報")).to_be_visible()
         expect(operator.get_by_role("button", name="指派評審")).to_be_visible()
@@ -305,20 +344,21 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
             _assign_reviewer(operator, expect, reviewer)
         expect(operator.get_by_text("已指派", exact=True)).to_have_count(len(REVIEWERS))
 
-        # 3. reviewer_demo：看到「我的評審任務」→ 申報無衝突 → 提交評分
+        # 4. reviewer_demo：看到「我的評審任務」→ 申報無衝突 → 提交評分；同樣可下載本案回執
         reviewer_page = open_as("reviewer_demo", REVIEWERS[0]["user"])
         _open_demo_case(reviewer_page, expect)
         _open_review_tab(reviewer_page, expect)
         expect(reviewer_page.get_by_text("加權總分")).to_have_count(0)  # 簽發前盲評
         _submit_review(reviewer_page, expect, REVIEWERS[0])
+        _download_receipt(reviewer_page, expect, live_server["workdir"], receipt_id, "reviewer_demo")
 
-        # 4. reviewer2_demo：同樣申報與提交（第二份有效評分）
+        # 5. reviewer2_demo：同樣申報與提交（第二份有效評分）
         reviewer2_page = open_as("reviewer2_demo", REVIEWERS[1]["user"])
         _open_demo_case(reviewer2_page, expect)
         _open_review_tab(reviewer2_page, expect)
         _submit_review(reviewer2_page, expect, REVIEWERS[1])
 
-        # 5. operator：狀態推進；既有 needs_human 發現須先登記人工覆核
+        # 6. operator：狀態推進；既有 needs_human 發現須先登記人工覆核
         operator.reload()
         expect(operator.get_by_role("heading", name=CASE_TITLE, level=1)).to_be_visible()
         _open_review_tab(operator, expect)
@@ -340,7 +380,7 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
         expect(operator.get_by_text("待批核").first).to_be_visible()
         expect(operator.get_by_text("人工覆核記錄")).to_be_visible()
 
-        # 6. approver_demo：作出批核 → 簽發成功
+        # 7. approver_demo：作出批核 → 簽發成功
         approver = open_as("approver_demo", "approver_demo")
         _open_demo_case(approver, expect)
         _open_review_tab(approver, expect)
@@ -365,7 +405,7 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
         _expect_signoff_requirement(approver, expect, badge_text="已簽發")  # 批核後斷言
         expect(approver.get_by_text("個案已簽發，評審記錄已鎖定。")).to_be_visible()
 
-        # 7. reviewer_demo：簽發後再看同一個案 → 盲評解除（多行評分與加權總分可見）
+        # 8. reviewer_demo：簽發後再看同一個案 → 盲評解除（多行評分與加權總分可見）
         reviewer_page.reload()
         expect(reviewer_page.get_by_role("heading", name=CASE_TITLE, level=1)).to_be_visible()
         _open_review_tab(reviewer_page, expect)

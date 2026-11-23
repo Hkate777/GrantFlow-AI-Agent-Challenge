@@ -90,7 +90,7 @@ def _intake_view(case: dict, program: Program | None) -> dict:
     """收件回執：新個案用入庫時保存的 intake；升級前的舊個案給推導回執。"""
     intake = case.get("intake")
     if isinstance(intake, dict) and intake.get("receipt_id"):
-        return intake
+        return dict(intake)
     return {"receipt_id": f"LEGACY-{str(case.get('id', ''))[:8].upper()}",
             "channel": case.get("channel", ""), "received_at": case.get("received_at", ""),
             "timezone": program.timezone if program else "",
@@ -133,6 +133,17 @@ class Workspace:
             raise ValueError(f"找不到計劃「{program_id}」。") from exc
 
     @staticmethod
+    def _snapshot_program(case: dict) -> Program | None:
+        """由隨案快照重建計劃：當前配置被移除後，回執與截止判定仍可顯示。"""
+        snapshot = case.get("program_snapshot")
+        if not isinstance(snapshot, dict):
+            return None
+        try:
+            return Program.from_snapshot(snapshot)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @staticmethod
     def _prepare(app: Application, program: Program) -> dict:
         extracted = extract_fields(app, MockLLM())
         extracted["_program_name"] = program.name
@@ -144,9 +155,12 @@ class Workspace:
                   message_id: str = "") -> dict:
         program = self.program(app.program)
         received_at = _now()
+        # 回執編號的日期段用「計劃時區的當地日期」，與截止判定同一口徑；
+        # 若用 UTC 日期，香港清晨收件會出現回執寫 11-23、截止判定寫 11-24 的矛盾。
+        stamp = local_date(datetime.fromisoformat(received_at), program.timezone).strftime("%Y%m%d")
         intake = {
             # 回執編號由「收件日期 + 內容摘要」決定：同一份申請重送可重現同一編號。
-            "receipt_id": f"GF-{received_at[:10].replace('-', '')}-"
+            "receipt_id": f"GF-{stamp}-"
                           f"{hashlib.sha256(digest.encode('utf-8')).hexdigest()[:8].upper()}",
             "channel": channel, "received_at": received_at,
             "timezone": program.timezone, "digest": digest,
@@ -247,12 +261,15 @@ class Workspace:
             decision = {key: decision[key] for key in ("actor", "reason", "outcome", "at", "rule_version",
                                                        "program_snapshot")}
         program = self.programs.get(app["program"])
+        # 回執與截止判定以「當前配置，否則隨案快照」為準：計劃被移除後仍可回答
+        # 收件時刻與截止狀態（與評審包的快照回退優先序一致）。
+        display_program = program or self._snapshot_program(case)
         return {
             "id": case["id"], "app_id": app["app_id"], "program_id": app["program"], "title": app["title"],
             "applicant": app["applicant"], "email": app["email"], "team": app["team"], "fields": app["fields"],
             "channel": case["channel"], "revision": case["revision"], "received_at": case["received_at"],
-            "intake": _intake_view(case, program),
-            "deadline": _deadline_view(case, program),
+            "intake": _intake_view(case, display_program),
+            "deadline": _deadline_view(case, display_program),
             "rule_version": (decision["rule_version"] if decision else
                              program.rule_version if program else case["rule_version"]),
             "documents": [{key: doc[key] for key in ("name", "doc_type", "error")} for doc in app["docs"]],

@@ -8,8 +8,11 @@
 - 升級前沒有 intake 的舊個案，回執由既有欄位推導並標示 legacy。
 """
 import base64
+import hashlib
 import json
-from datetime import datetime
+import shutil
+from dataclasses import asdict
+from datetime import date, datetime
 from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -82,10 +85,14 @@ def test_receipt_is_recorded_with_program_timezone(tmp_path):
     assert intake["timezone"] == "Asia/Hong_Kong"
     assert intake["digest"] and len(intake["digest"]) == 64
     assert intake["received_at"] == case["received_at"]
-    local_date = datetime.fromisoformat(intake["received_at"]).astimezone(
-        ZoneInfo("Asia/Hong_Kong")).date().isoformat()
+    received_local = datetime.fromisoformat(intake["received_at"]).astimezone(
+        ZoneInfo("Asia/Hong_Kong")).date()
+    # 回執編號的日期段必須與回執自己宣示的權威收件日期一致（R1）。
+    assert intake["receipt_id"].split("-")[1] == received_local.strftime("%Y%m%d")
+    expected_state = "late" if received_local > date.fromisoformat("2027-01-03") else "on_time"
     assert case["deadline"] == {"due": "2027-01-03", "timezone": "Asia/Hong_Kong",
-                                "received_local_date": local_date, "state": "on_time"}
+                                "received_local_date": received_local.isoformat(),
+                                "state": expected_state}
 
 
 def test_receipt_id_is_stable_on_replay(tmp_path):
@@ -141,7 +148,7 @@ def test_receipt_endpoint_auth_scope_and_text_format(tmp_path):
     assert text.status_code == 200
     assert text.headers["content-type"].startswith("text/plain")
     assert case["intake"]["receipt_id"] in text.text          # 回執編號不被去識別化破壞
-    assert "截止前收到" in text.text
+    assert "截止判定：" in text.text and "Asia/Hong_Kong" in text.text
     assert f'filename="{case["intake"]["receipt_id"]}.txt"' in text.headers["content-disposition"]
 
 
@@ -187,6 +194,42 @@ def test_legacy_case_receipt_is_derived(tmp_path):
     assert payload["channel"] == "web"
     text = client.get(f"/api/cases/{case['id']}/receipt", params={"format": "text"}).text
     assert "升級前個案" in text
+
+
+def test_receipt_falls_back_to_program_snapshot_when_plan_removed(tmp_path):
+    """計劃配置被移除後，回執仍由隨案快照回答截止日與時區（R3）。"""
+    database = tmp_path / "cases.sqlite3"
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    repo_configs = Path(__file__).resolve().parents[1] / "configs"
+    (configs / "program_demo.yaml").write_text(
+        (repo_configs / "program_demo.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    client = _client(database, configs=configs)
+    case = _submit(client, "RCPT-SNAP")
+
+    (configs / "program_demo.yaml").unlink()
+    shutil.copy(repo_configs / "campus_pilot.yaml", configs / "campus_pilot.yaml")
+    fresh = _client(database, configs=configs)
+    payload = fresh.get(f"/api/cases/{case['id']}/receipt").json()
+    assert payload["deadline"]["due"] == "2027-01-03"
+    assert payload["deadline"]["timezone"] == "Asia/Hong_Kong"
+    assert payload["deadline"]["state"] in {"on_time", "late"}
+    assert payload["deadline"]["received_local_date"]
+
+
+def test_default_timezone_does_not_change_rule_version(tmp_path):
+    """預設時區不進版本雜湊：既有香港計劃升級後不應被誤報「規則已更新」（R2）。"""
+    source = Path(__file__).resolve().parents[1] / "configs" / "program_demo.yaml"
+    program = Program.load(source)
+    payload = asdict(program)
+    payload.pop("timezone", None)
+    expected = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True)
+                              .encode("utf-8")).hexdigest()[:16]
+    assert program.rule_version == expected
+
+    configs = tmp_path / "configs"
+    _write_program(configs, "America/New_York")
+    assert Program.load(configs / "program_demo.yaml").rule_version != program.rule_version
 
 
 def test_program_rejects_invalid_timezone(tmp_path):

@@ -72,7 +72,13 @@ class Program:
 
     @property
     def rule_version(self) -> str:
-        encoded = json.dumps(asdict(self), ensure_ascii=False, sort_keys=True).encode("utf-8")
+        payload = asdict(self)
+        # 預設時區不參與版本雜湊：否則新增 timezone 欄位會令所有既有計劃一夕變成
+        # 「規則已更新」，而原本就是香港時區的計劃其實沒有任何改變。非預設時區
+        # 仍會改變版本——那確實改變了截止判定的政策。
+        if payload.get("timezone") == "Asia/Hong_Kong":
+            payload.pop("timezone", None)
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:16]
 
     @classmethod
