@@ -542,7 +542,10 @@ function scoreGrid(record, program) {
 // P1-04 角色感知：服務端為硬閘，前端只做對應的界面顯隱；身份取得失敗時保持原有界面。
 const roleIs = (...roles) => Boolean(state.me) && roles.includes(state.me.role);
 const isReviewer = () => roleIs("reviewer");
-const canManageReview = () => !state.me || !["reviewer", "finance"].includes(state.me.role);
+// P0-07：服務端角色守衛為硬閘，前端按角色顯示可執行的操作（避免一按即 403）。
+const canBulkScore = () => !state.me || state.me.role === "admin";          // 批次評分更正僅 admin
+const canResolveCase = () => !state.me || ["operator", "admin"].includes(state.me.role);
+const canSignDecision = () => !state.me || ["approver", "admin"].includes(state.me.role);
 const canManageAssign = () => !state.me || ["operator", "admin"].includes(state.me.role);
 
 const assignmentStatusLabels = { assigned: "已指派", declared: "已申報無衝突", submitted: "已評分", recused: "已迴避" };
@@ -707,12 +710,12 @@ async function reviewView(record, program) {
     return el("div", "stack", editor, reviewerPanel(record, program), assignmentsPanel(record), reviewerNotes(assessment));
   }
   const actionGroup = el("div", "actions");
-  if (!final && canManageReview() && state.editor !== "scores") actionGroup.append(button(record.scores?.length ? "編輯評分" : "填寫評分", () => openEditor("review", "scores")));
+  if (!final && canBulkScore() && state.editor !== "scores") actionGroup.append(button(record.scores?.length ? "編輯評分" : "填寫評分", () => openEditor("review", "scores")));
   const canResolve = (assessment.holds || []).some((hold) => ["needs_review", "pending_deliberation"].includes(hold))
     || (!record.resolution && (record.findings || []).some((finding) => finding.needs_human));
-  if (!final && canResolve && canManageReview() && state.editor !== "resolution") actionGroup.append(button("登記人工覆核", () => openEditor("review", "resolution")));
+  if (!final && canResolve && canResolveCase() && state.editor !== "resolution") actionGroup.append(button("登記人工覆核", () => openEditor("review", "resolution")));
   const canDecide = assessment.approval_allowed || assessment.decline_allowed;
-  if (!final && canDecide && canManageReview() && state.editor !== "decision") actionGroup.append(button("作出批核", () => openEditor("review", "decision"), "primary"));
+  if (!final && canDecide && canSignDecision() && state.editor !== "decision") actionGroup.append(button("作出批核", () => openEditor("review", "decision"), "primary"));
   const totals = [["加權總分（滿分 100）", numberText(assessment.weighted_total)], ["評分差距", numberText(assessment.spread)]];
   const notes = [
     ["待辦事項", assessment.todos], ["評分提示", assessment.flags], ["評分問題", assessment.validation_errors],

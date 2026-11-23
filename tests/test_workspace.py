@@ -128,7 +128,6 @@ def test_manual_approval_and_project_survive_restart(tmp_path):
         assert any("Monthly report" in warning for warning in saved["project"]["alerts"])
         # P0-06：審計事件綁定服務端身份；前端自填的 actor 不再作為審計證據。
         # P0-07：簽發事件綁定 approver 服務端身份；前端自填 Officer 被忽略。
-        # P0-07：簽發事件綁定 approver 服務端身份；前端自填 Officer 被忽略。
         # audit[-1] 是最後的台帳更新（finance 角色）。
         sign_event = next(event for event in saved["audit"] if event["action"] == "decision_signed")
         assert sign_event["actor"] == "主管（演示）"

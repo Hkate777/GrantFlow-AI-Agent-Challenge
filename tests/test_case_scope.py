@@ -264,6 +264,15 @@ def test_reviewer_cannot_see_other_case_ids_in_duplicate_findings(tmp_path):
     assert second["app_id"] not in findings_json
     assert "另一宗申請" in findings_json
 
+    # 可追溯物料的依據卡（claim/narrative）同樣不得帶出另一個個案編號。
+    trace = client.get(f"/api/cases/{first['id']}/traceability", headers=reviewer).json()
+    trace_text = json.dumps(trace, ensure_ascii=False)
+    assert second["app_id"] not in trace_text
+    assert "另一宗申請" in trace_text
+    operator_trace = json.dumps(client.get(f"/api/cases/{first['id']}/traceability").json(),
+                                ensure_ascii=False)
+    assert second["app_id"] in operator_trace
+
     # 經辦仍見完整的跨個案清單（機構內部查核需要）。
     operator = json.dumps(client.get(f"/api/cases/{first['id']}").json()["findings"], ensure_ascii=False)
     assert second["app_id"] in operator

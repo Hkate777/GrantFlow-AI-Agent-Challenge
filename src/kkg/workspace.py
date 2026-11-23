@@ -58,6 +58,30 @@ def _project(data: dict) -> tuple[list[Milestone], list[PeriodicReport], list[Di
             [Disbursement(**item) for item in data["disbursements"]])
 
 
+def mask_foreign_app_ids(rows: list[dict], app_id: str) -> list[dict]:
+    """把跨個案批次發現中的其他申請編號遮蔽為「另一宗申請」。
+
+    P0-03：批次查重會把同組其他個案編號寫進 finding（message 與
+    application_ids），評審只獲授權本案，不應從發現文字得知其他申請的
+    存在與編號。經辦/主管/財務/admin 仍見完整清單。替換按長度由長到短，
+    避免 APP-1 / APP-10 這類前綴關係把較長編號切壞。
+    """
+    masked = []
+    for row in rows:
+        others = [item for item in (row.get("application_ids") or []) if item and item != app_id]
+        if not others:
+            masked.append(row)
+            continue
+        cleaned = dict(row)
+        cleaned["application_ids"] = [app_id] + ["（另一宗申請）"] * len(others)
+        message = str(cleaned.get("message", ""))
+        for other in sorted(others, key=len, reverse=True):
+            message = message.replace(other, "另一宗申請")
+        cleaned["message"] = message
+        masked.append(cleaned)
+    return masked
+
+
 class Workspace:
     def __init__(self, store: CaseStore, programs: dict[str, Program]):
         self.store = store
@@ -252,12 +276,17 @@ class Workspace:
         program = self.programs.get(program_id)
         if program is None:
             program = Program(program_id, program_id)
+        blinded = bool(reviewer_id) and not detail["decision"]
+        finding_rows = detail["findings"]
+        if blinded:
+            # P0-03：依據卡的 claim/narrative 由 finding.message 生成，會在
+            # 「可追溯」分頁帶出同組其他申請編號；先遮蔽再建卡片與評測。
+            finding_rows = mask_foreign_app_ids(finding_rows, app.app_id)
         findings = [
             Finding(**{**row, "finding_type": FindingType(row["finding_type"]),
                        "severity": Severity(row["severity"])})
-            for row in detail["findings"]
+            for row in finding_rows
         ]
-        blinded = bool(reviewer_id) and not detail["decision"]
         rows = detail["scores"]
         if blinded:
             rows = [row for row in rows
