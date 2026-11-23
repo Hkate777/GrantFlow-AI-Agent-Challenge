@@ -222,12 +222,13 @@ def followup_todos(app_id: str, result: dict) -> list[str]:
         todos = ["歸檔評審資料包與審計日誌"]
         if result["status"] == "approved":
             todos.append("建立項目追蹤台賬（里程碑/資助發放/定期報告）")
-        todos.append(f"[{app_id}] 按核准流程發送已簽發的評審結果通知")
-        return todos
+        todos.append("按核准流程發送已簽發的評審結果通知")
+        return [f"[{app_id}] {task}" for task in todos]
     holds = result.get("holds") or []
     todos = [STATUS_LABELS[status] for status in holds] or ["由負責人確認及簽發結果"]
     todos += [f"安排 {reviewer} 迴避並更正評分" for reviewer in result.get("active_conflicts", [])]
     if result.get("flags"):
-        todos.append(f"[{app_id}] 組織複議會議：處理評分分歧（{len(result['flags'])}項）")
-    todos.append(f"[{app_id}] 歸檔評審資料包與審計日誌")
+        todos.append(f"組織複議會議：處理評分分歧（{len(result['flags'])}項）")
+    todos.append("歸檔評審資料包與審計日誌")
+    # 統一在最後加個案編號前綴，避免個別代辦重複出現「[APP-…] [APP-…]」。
     return [f"[{app_id}] {task}" for task in todos]

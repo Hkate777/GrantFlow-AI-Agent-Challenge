@@ -245,6 +245,21 @@ def _blind(detail: dict, identity: Identity) -> dict:
     return {**detail, "scores": mine, "assessment": assessment}
 
 
+def _require_case_access(detail: dict, identity: Identity) -> None:
+    """P0-03 個案級授權：評審角色只可查閱「已指派且未迴避」的個案。
+
+    經辦、主管、財務與 admin 屬機構內部職責，讀取範圍不變；評審多為外部或
+    兼任人員，以個案指派作為最小授權範圍——詳情、評審包、可追溯物料與管理
+    報告一律同受此限。升級前的舊個案沒有 assignments 鍵，等同未指派。
+    """
+    if identity.role != "reviewer":
+        return
+    rows = detail.get("assignments") or []
+    if not any(row.get("reviewer_id") == identity.account_id and row.get("status") != "recused"
+               for row in rows):
+        raise Forbidden("此個案未指派給你，或你已申報迴避，無法查閱。")
+
+
 def create_app(database: str | Path | None = None, configs: Path | None = None,
                runtime: RuntimeConfig | None = None) -> FastAPI:
     database = database or os.environ.get("GRANTFLOW_DB") or BASE / "output/grantflow.sqlite3"
@@ -376,17 +391,24 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     def cases(limit: int | None = None, offset: int = 0,
               identity: Identity = Depends(_require_identity)):
         # 不帶分頁參數 → 舊形狀（純陣列，相容既有前端）；帶 limit → 分頁對象。
-        result = workspace.list(limit=limit, offset=offset)
+        # P0-03：評審角色只回傳本人被指派且未迴避的個案（total 同步縮小）。
+        result = workspace.list(limit=limit, offset=offset,
+                                reviewer_id=identity.account_id if identity.role == "reviewer" else None)
         if identity.role == "reviewer":
-            # 盲評：列表對評審隱去加權總分（他人彙總不可見）。
-            items = [{key: value for key, value in item.items() if key != "weighted_total"}
+            # P1-04 盲評：簽發前列表隱去加權總分；簽發後（approved/declined）解除，
+            # 與個案詳情、評審包的解盲時點一致。
+            released = {"approved", "declined"}
+            items = [item if item.get("status") in released else
+                     {key: value for key, value in item.items() if key != "weighted_total"}
                      for item in result["items"]]
             result = {**result, "items": items}
         return result["items"] if limit is None else result
 
     @api.get("/api/cases/{case_id}")
     def case(case_id: str, identity: Identity = Depends(_require_identity)):
-        return _blind(workspace.get(case_id)[0], identity)
+        detail = workspace.get(case_id)[0]
+        _require_case_access(detail, identity)
+        return _blind(detail, identity)
 
     @api.post("/api/demo")
     def seed(identity: Identity = Depends(_require_role(*ROLE_SUBMIT))):
@@ -425,6 +447,15 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         # 同一帳號不得重複提交多份評分。本機演示模式保留舊行為以便重現示範。
         # P1-04：本端點為批量通道（本機演示/管理員更正用）；評審工作流請走下方 POST 身份綁定端點。
         remote = api.state.runtime.remote_access
+        if remote and identity.role != "admin":
+            # 遠端模式的評審不可用批量覆寫通道：否則可整批覆寫他人評分，繞過
+            # 「已指派／已申報／未迴避」三閘。一律改走身份綁定的單行 upsert。
+            if len(data.scores) != 1:
+                raise ValueError("遠端模式每次只可提交本人一份評分。")
+            row = data.scores[0]
+            return _blind(workspace.score_own(case_id, data.revision, identity.account_id,
+                                              identity.display_name, row.criteria, row.comment),
+                          identity)
         rows: list[ReviewScore] = []
         for row in data.scores:
             payload = row.model_dump()
@@ -477,6 +508,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     @api.get("/api/cases/{case_id}/pack")
     def pack(case_id: str, identity: Identity = Depends(_require_identity)):
         detail, app = workspace.get(case_id)
+        _require_case_access(detail, identity)  # P0-03：未指派／已迴避者不可取得評審包
         detail = _blind(detail, identity)  # P1-04：評審導出的評審包同樣盲評
         # 計劃定義優先序：簽發時快照（版本鎖定）→ 收件時快照 → 當前配置。
         # 避免同名計劃改版後出現「舊結果配新維度」的歷史包。
@@ -525,11 +557,13 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         與 CLI `[7/7]` 共用同一套規則式生成邏輯；輸出已去識別化。這是能力
         可達性端點——Web 操作員無需跑命令列即可查閱五項可追溯模組的結果。
         """
+        _require_case_access(workspace.get(case_id)[0], identity)  # P0-03：個案級授權
         return workspace.traceability(case_id)
 
     @api.get("/api/cases/{case_id}/report", response_class=PlainTextResponse)
     def report(case_id: str, identity: Identity = Depends(_require_identity)):
         detail, app = workspace.get(case_id)
+        _require_case_access(detail, identity)  # P0-03：評審不可越權讀取管理報告
         if detail["assessment"]["status"] != "approved":
             raise HTTPException(409, "請先簽發通過結果。")
         current = detail["project"]

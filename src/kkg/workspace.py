@@ -92,16 +92,28 @@ class Workspace:
                f"{app.app_id} · {channel} · {app.program}@{program.rule_version}")
         return case
 
-    def _batch_findings(self, records: list[dict]) -> dict[tuple[str, str], list[Finding]]:
-        grouped: dict[str, list[Application]] = {}
-        for record in records:
-            app = _application(record)
-            grouped.setdefault(app.program, []).append(app)
+    def _batch_findings(self, connection, program_ids: set[str] | None = None
+                        ) -> dict[tuple[str, str], list[Finding]]:
+        """按計劃全集計算批次發現（跨申請查重與預算離羣）。
+
+        P0-10：批次發現不能只看當前分頁——否則同一宗個案會因為落在不同頁、
+        詳情或評審包而得到不同狀態。此處以輕量投影讀取整個計劃的鍵值（不載入
+        全文與證據），對仍存在的計劃計算；已移除計劃的歷史個案不參與跨案比對
+        （但仍可查閱與匯出）。
+        """
+        wanted = {program_id for program_id in (program_ids if program_ids is not None else self.programs)
+                  if program_id in self.programs}
         findings: dict[tuple[str, str], list[Finding]] = {}
-        for program_id, applications in grouped.items():
-            # A removed plan remains readable in records signed under it.
-            if program_id not in self.programs:
+        for program_id in sorted(wanted):
+            briefs = [brief for brief in self.store.briefs(connection, program_id) if brief["app_id"]]
+            if not briefs:
                 continue
+            applications = [
+                Application(brief["app_id"], program_id, brief["title"] or "",
+                            brief["applicant"] or "", email=brief["email"] or "",
+                            fields={"budget": brief["budget"]})
+                for brief in briefs
+            ]
             pipeline = Pipeline(self.program(program_id), MockLLM())
             for finding in pipeline.batch_checks(applications):
                 for app_id in finding.application_ids:
@@ -175,16 +187,29 @@ class Workspace:
             "project": project_status(*_project(case["project"])), "audit": case["audit"],
         }
 
-    def list(self, *, limit: int | None = None, offset: int = 0) -> dict:
+    def list(self, *, limit: int | None = None, offset: int = 0,
+             reviewer_id: str | None = None) -> dict:
         """個案列表。默認全量（舊行為）；傳 limit/offset 時分頁並回傳總數。
 
-        注意：批次檢查（重複/離羣）目前僅對當前頁的個案計算——跨頁查重
-        在大批次場景下需配合 P1 的持久化工作佇列與索引改造。
+        P0-03：傳 reviewer_id 時只回傳本人被指派且未迴避的個案，total 同步為
+        過濾後數量（前端分頁不會出現空頁錯位）。
+        P0-10：批次發現按計劃全集計算，任一頁、詳情與評審包對同一案一致。
         """
+        if limit is not None and limit < 0:
+            raise ValueError("limit 不可為負數。")
+        if offset < 0:
+            raise ValueError("offset 不可為負數。")
         with self.store.transaction() as connection:
-            records = self.store.list(connection, limit=limit, offset=offset)
-            total = self.store.count(connection)
-        batch = self._batch_findings(records)
+            if reviewer_id is None:
+                records = self.store.list(connection, limit=limit, offset=offset)
+                total = self.store.count(connection)
+            else:
+                ids = self.store.assigned_ids(connection, reviewer_id)
+                total = len(ids)
+                window = ids[offset:] if limit is None else ids[offset:offset + limit]
+                records = [self.store.get(connection, case_id) for case_id in window]
+            batch = self._batch_findings(connection, {record["application"]["program"]
+                                                      for record in records})
         fields = ("id", "channel", "revision", "received_at")
         app_fields = ("app_id", "title", "applicant")
         items = [
@@ -200,8 +225,8 @@ class Workspace:
     def get(self, case_id: str) -> tuple[dict, Application]:
         with self.store.transaction() as connection:
             case = self.store.get(connection, case_id)
-            records = self.store.list(connection, case["application"]["program"])
-        return self._view(case, self._batch_findings(records)), _application(case)
+            batch = self._batch_findings(connection, {case["application"]["program"]})
+        return self._view(case, batch), _application(case)
 
     def traceability(self, case_id: str) -> dict:
         """為單一個案即時生成可追溯物料：依據卡、合規分級、確定性評分與評測。
@@ -284,12 +309,11 @@ class Workspace:
             if post_award and (not case["decision"] or case["decision"]["outcome"] != "approved"):
                 raise WorkspaceConflict("請先簽發通過結果，再更新項目台帳。")
             records = self.store.list(connection, case["application"]["program"])
-            batch = self._batch_findings(records)
+            batch = self._batch_findings(connection, {case["application"]["program"]})
             operation(case, batch)
             case["revision"] += 1
             self.store.update(connection, case)
-            records = [case if record["id"] == case_id else record for record in records]
-            return self._view(case, self._batch_findings(records))
+            return self._view(case, self._batch_findings(connection, {case["application"]["program"]}))
 
     def amend(self, case_id: str, revision: int, actor: str, metadata: dict,
               files: list[tuple[str, bytes]], removed: list[str]) -> dict:

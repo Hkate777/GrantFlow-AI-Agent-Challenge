@@ -293,3 +293,23 @@ def test_signed_pack_uses_sign_time_rule_version(tmp_path):
     assert "V2準則甲" in checklist and "V2準則乙" in checklist
     assert "V1維度" not in checklist
     assert review["weighted_total"] is not None
+
+# ---------- 附加：待辦前綴只加一次（前端顯示「[APP-…] [APP-…]」的來源） ----------
+
+
+def test_followup_todos_prefix_appears_once_per_item():
+    from kkg.review import followup_todos
+
+    scenarios = [
+        {"status": "awaiting_decision", "holds": [], "flags": []},
+        {"status": "pending_scores", "holds": ["pending_scores"], "flags": []},
+        {"status": "needs_review", "holds": ["needs_review", "pending_deliberation"],
+         "flags": ["評審分歧顯著"], "active_conflicts": ["評審甲"]},
+        {"status": "approved", "holds": [], "flags": []},
+        {"status": "declined", "holds": [], "flags": []},
+    ]
+    for result in scenarios:
+        todos = followup_todos("APP-2027-001", result)
+        assert todos and all(item.startswith("[APP-2027-001] ") for item in todos), todos
+        assert not any("[APP-2027-001] [APP-2027-001]" in item for item in todos), todos
+        assert any("歸檔評審資料包與審計日誌" in item for item in todos), todos

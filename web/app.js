@@ -172,7 +172,8 @@ function panel(title, body, action = null) {
 }
 
 function pairs(values, className = "data-pairs") {
-  return el("dl", className, ...values.map(([label, value]) => el("div", "", el("dt", "", label), el("dd", "", valueText(value)))));
+  return el("dl", className, ...values.map(([label, value]) => el("div", "", el("dt", "", label),
+    el("dd", "", value instanceof Node ? value : valueText(value)))));
 }
 
 function programFor(id) {
@@ -648,17 +649,51 @@ function reviewerNotes(assessment) {
   return notes.length ? el("div", "", ...notes) : null;
 }
 
-function reviewView(record, program) {
+// P1-05 簽發要求：把評委最低人數、已指派（未迴避）與已提交評分在簽發前明示。
+// 後端本來已硬擋人數不足，但經辦／主管在界面上只見「不能批核」，不知道尚欠幾人。
+function signoffRequirement(record, program) {
+  const minimum = Math.max(Number(program?.min_reviewers) || 1, 1);
+  const scored = (record.scores || []).filter((row) => row?.reviewer).length;
+  const active = (record.assignments || []).filter((row) => row.status !== "recused").length;
+  const missing = Math.max(minimum - scored, 0);
+  const lines = [
+    `評委最低人數：${minimum} 名。`,
+    `已指派（未迴避）：${active} 名；已提交評分：${scored} 名。`,
+  ];
+  if (record.decision) {
+    lines.push("個案已簽發，評審記錄已鎖定。");
+  } else if (missing) {
+    lines.push(`尚需 ${missing} 名評委提交評分，方可進入簽發。`);
+  } else {
+    lines.push("評分人數已達最低要求。");
+  }
+  const holds = assessmentFor(record).holds || [];
+  if (!record.decision && holds.includes("pending_assignment")) {
+    lines.push("仍有評審未指派，請先在「評審指派與利益申報」完成指派。");
+  }
+  return { minimum, scored, active, missing, text: lines.join(" ") };
+}
+
+function signoffPanel(record, program) {
+  const requirement = signoffRequirement(record, program);
+  if (record.decision) {
+    return panel("簽發要求", el("p", "hint", requirement.text), badge("已簽發", "success"));
+  }
+  const met = !requirement.missing && requirement.active >= requirement.minimum;
+  return panel("簽發要求", el("p", "hint", requirement.text), badge(met ? "已達標" : "未達標", met ? "success" : "error"));
+}
+
+async function reviewView(record, program) {
   const assessment = assessmentFor(record);
   const final = isFinal(record);
   let editor;
   if (state.editor === "scores") editor = scoresForm(record, program);
   if (state.editor === "resolution") editor = resolutionForm(record);
-  if (state.editor === "decision") editor = decisionForm(record);
-  if (state.editor === "assignments") editor = assignForm(record);
+  if (state.editor === "decision") editor = decisionForm(record, program);
+  if (state.editor === "assignments") editor = await assignForm(record);
   if (state.editor === "my-score") editor = myScoreForm(record, program);
   if (state.editor === "conflict") editor = conflictForm(record, state.conflictHasConflict);
-  if (isReviewer()) {
+  if (isReviewer() && !final) {
     // P1-04 盲評：服務端已隱去他人評分與彙總；評審界面聚焦自身任務與申報。
     return el("div", "stack", editor, reviewerPanel(record, program), assignmentsPanel(record), reviewerNotes(assessment));
   }
@@ -681,7 +716,9 @@ function reviewView(record, program) {
     ["結果", statusLabel(record.decision.outcome)], ["登記人", record.decision.actor], ["理由", record.decision.reason],
   ])) : null;
   const resultNotice = assessment.notice ? panel("結果通知稿", el("p", "block-text", assessment.notice)) : null;
-  return el("div", "stack", editor, summary, panel("個別評分", scoreGrid(record, program)), assignmentsPanel(record), resolution, decision, resultNotice);
+  // 簽發後解除盲評：評審角色改見全量評分與加權總分（服務端已放行），但不出現簽發／更正按鈕。
+  const signoff = isReviewer() ? null : signoffPanel(record, program);
+  return el("div", "stack", editor, summary, signoff, panel("個別評分", scoreGrid(record, program)), assignmentsPanel(record), resolution, decision, resultNotice);
 }
 
 const projectStatusLabels = {
@@ -866,12 +903,28 @@ function renderCase(focus = false) {
   });
   const views = { overview: overviewView, review: reviewView, trace: traceabilityView,
     project: projectView, audit: auditView };
-  const body = el("div", "case-panel", views[state.tab](record, program));
+  const tab = state.tab;
+  const view = views[tab](record, program);
+  const pending = view && typeof view.then === "function";
+  // 非同步編輯器（例如「指派評審」要先載入可指派名單）先渲染載入態，
+  // 完成後才替換內容；直接 append Promise 會變成 "[object Promise]" 而擋住整個流程。
+  const body = el("div", "case-panel", pending ? el("p", "loading-label", "正在載入…") : view);
   body.id = "case-panel";
   body.setAttribute("role", "tabpanel");
-  body.setAttribute("aria-labelledby", `case-tab-${state.tab}`);
+  body.setAttribute("aria-labelledby", `case-tab-${tab}`);
   body.tabIndex = 0;
   show(header, statusbar, tabsList, body);
+  if (pending) {
+    view.then((node) => {
+      if (!node || state.tab !== tab || state.activeCase?.id !== record.id) return;
+      body.replaceChildren(node);
+      content.querySelector("form")?.querySelector("input, select, textarea")?.focus();
+    }).catch((error) => {
+      if (state.tab !== tab || state.activeCase?.id !== record.id) return;
+      body.replaceChildren(panel("載入失敗", messageBox(valueText(error.message || error), "error"),
+        button("重試", () => renderCase())));
+    });
+  }
   if (focus) content.focus();
 }
 
@@ -1149,8 +1202,9 @@ function resolutionForm(record) {
   });
 }
 
-function decisionForm(record) {
+function decisionForm(record, program) {
   const assessment = assessmentFor(record);
+  const requirement = signoffRequirement(record, program);
   const actor = input("text", "", { required: true });
   const reason = input("textarea", "", { required: true });
   const approved = input("radio", "approved", { name: "outcome", required: true, disabled: !assessment.approval_allowed });
@@ -1158,7 +1212,7 @@ function decisionForm(record) {
   const choices = el("fieldset", "form-group", el("legend", "", "批核結果"),
     el("label", "radio-choice", approved, "批核申請"), el("label", "radio-choice", declined, "拒絕申請"),
     !assessment.approval_allowed ? el("p", "hint", "待處理事項完成後才可批核申請。") : null);
-  return saveForm("作出批核", [choices, field("批核人", actor), field("批核理由", reason),
+  return saveForm("作出批核", [el("p", "hint", requirement.text), choices, field("批核人", actor), field("批核理由", reason),
     el("p", "hint", "確認後會鎖定個案的申請資料及評分，並產生結果通知稿。")], {
     inCase: true, label: "確認批核結果", success: "已登記批核結果。",
     submit: () => jsonRequest(`${casePath(record.id)}/decision`, "POST", {

@@ -1,0 +1,210 @@
+"""P0-03 個案級授權回歸：評審只可查閱／導出「已指派且未迴避」的個案。
+
+P1-04 的驗收要求是「未指派或已迴避人員無法取得評審包或提交分數」；
+本檔補上讀取側的硬閘：列表按指派過濾、詳情/評審包/可追溯/管理報告一律 403。
+經辦、主管、財務與 admin 屬機構內部職責，讀取範圍不變。
+"""
+import base64
+import io
+import json
+import zipfile
+
+from fastapi.testclient import TestClient
+
+import app
+from conftest import ROLE_AUTH
+
+
+def _headers(user, password="demo"):
+    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    return {"Authorization": f"Basic {token}"}
+
+
+def _client(path):
+    client = TestClient(app.create_app(path), client=("127.0.0.1", 41000))
+    client.headers.update(_headers("demo"))   # 經辦 demo/operator
+    return client
+
+
+def _metadata(app_id, email="scope@example.test"):
+    return {"app_id": app_id, "program_id": "HK-ACC-2027", "title": f"Fixture {app_id}",
+            "applicant": f"Fixture team {app_id}", "email": email, "team": ["Team lead"],
+            "fields": {"org_type": "university", "contact": "Team lead", "email": email,
+                       "budget": 120000, "duration_m": 6}}
+
+
+def _files():
+    return [("files", ("proposal.txt", b"requested_budget: 120000 HKD", "text/plain")),
+            ("files", ("budget.csv", b"item,amount\nMaterials,120000\n", "text/csv")),
+            ("files", ("cv.txt", b"Team lead biography.", "text/plain"))]
+
+
+def _submit(client, app_id, email="scope@example.test"):
+    response = client.post("/api/cases", data={"metadata": json.dumps(_metadata(app_id, email))},
+                           files=_files())
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _assign(client, case, reviewer_id):
+    detail = client.get(f"/api/cases/{case['id']}").json()
+    response = client.post(f"/api/cases/{case['id']}/assignments", json={
+        "revision": detail["revision"], "reviewer_id": reviewer_id})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_reviewer_list_only_contains_assigned_cases(tmp_path):
+    client = _client(tmp_path / "cases.sqlite3")
+    assigned = _submit(client, "SCOPE-1", "scope1@example.test")
+    unassigned = _submit(client, "SCOPE-2", "scope2@example.test")
+    _assign(client, assigned, "reviewer_demo")
+
+    reviewer = _headers("reviewer_demo")
+    listed = client.get("/api/cases", headers=reviewer).json()
+    assert [item["id"] for item in listed] == [assigned["id"]]      # 只見到自己獲指派的個案
+    assert listed[0]["id"] != unassigned["id"]
+    page = client.get("/api/cases", params={"limit": 10, "offset": 0}, headers=reviewer).json()
+    assert page["total"] == 1 and len(page["items"]) == 1
+    # 經辦視圖不變：兩宗都在。
+    assert {item["id"] for item in client.get("/api/cases").json()} == {assigned["id"], unassigned["id"]}
+
+
+def test_unassigned_reviewer_cannot_read_case_or_exports(tmp_path):
+    client = _client(tmp_path / "cases.sqlite3")
+    case = _submit(client, "SCOPE-3")
+    reviewer = _headers("reviewer_demo")
+
+    assert client.get(f"/api/cases/{case['id']}", headers=reviewer).status_code == 403
+    assert client.get(f"/api/cases/{case['id']}/pack", headers=reviewer).status_code == 403
+    assert client.get(f"/api/cases/{case['id']}/traceability", headers=reviewer).status_code == 403
+    # 範圍檢查先於狀態檢查：未簽發個案對未指派評審仍是 403（而非 409）。
+    assert client.get(f"/api/cases/{case['id']}/report", headers=reviewer).status_code == 403
+    # 主管與經辦不受個案指派限制（機構內部職責）。
+    assert client.get(f"/api/cases/{case['id']}", headers=ROLE_AUTH["approver"]).status_code == 200
+    assert client.get(f"/api/cases/{case['id']}", headers=ROLE_AUTH["finance"]).status_code == 200
+
+
+def test_assigned_reviewer_keeps_blind_pack_access(tmp_path):
+    client = _client(tmp_path / "cases.sqlite3")
+    case = _submit(client, "SCOPE-4")
+    _assign(client, case, "reviewer_demo")
+    reviewer = _headers("reviewer_demo")
+    detail = client.get(f"/api/cases/{case['id']}", headers=reviewer).json()
+    assert detail["id"] == case["id"]
+    assert "weighted_total" not in detail["assessment"]      # 盲評投影不變
+    pack = client.get(f"/api/cases/{case['id']}/pack", headers=reviewer)
+    assert pack.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(pack.content)) as archive:
+        review = json.loads(archive.read("review.json").decode("utf-8"))
+    assert "weighted_total" not in review
+
+
+def test_recused_reviewer_loses_case_access(tmp_path):
+    client = _client(tmp_path / "cases.sqlite3")
+    case = _submit(client, "SCOPE-5")
+    _assign(client, case, "reviewer_demo")
+    reviewer = _headers("reviewer_demo")
+    detail = client.get(f"/api/cases/{case['id']}", headers=reviewer).json()
+    recused = client.post(f"/api/cases/{case['id']}/conflict", json={
+        "revision": detail["revision"], "has_conflict": True, "note": "同一機構"}, headers=reviewer)
+    assert recused.status_code == 200, recused.text
+
+    # 已迴避 = 不再有權查閱該個案或取得評審包，且不再出現在列表中。
+    assert client.get(f"/api/cases/{case['id']}", headers=reviewer).status_code == 403
+    assert client.get(f"/api/cases/{case['id']}/pack", headers=reviewer).status_code == 403
+    assert client.get("/api/cases", headers=reviewer).json() == []
+    # 經辦仍可查閱（迴避記錄留在指派面板）。
+    assert client.get(f"/api/cases/{case['id']}").json()["assignments"][0]["status"] == "recused"
+
+
+def test_reviewer_sees_full_scores_after_signoff(tmp_path):
+    """簽發後解除盲評：列表與詳情都回傳加權總分與全部評分（與 P1-04 一致）。"""
+    client = _client(tmp_path / "cases.sqlite3")
+    case = _submit(client, "SCOPE-7", "signed@example.test")
+    for reviewer_id in ("reviewer_demo", "reviewer2_demo"):
+        _assign(client, case, reviewer_id)
+    criteria = {item["name"]: item["max_score"] for item in
+                next(program["criteria"] for program in client.get("/api/programs").json()
+                     if program["program_id"] == case["program_id"])}
+    detail = client.get(f"/api/cases/{case['id']}").json()
+    scored = client.put(f"/api/cases/{case['id']}/scores", json={
+        "revision": detail["revision"],
+        "scores": [{"reviewer": f"Reviewer {letter}", "criteria": criteria, "comment": "ok."}
+                   for letter in ("A", "B")]}, headers=ROLE_AUTH["reviewer"])
+    assert scored.status_code == 200, scored.text
+
+    sign = client.post(f"/api/cases/{case['id']}/decision", json={
+        "revision": scored.json()["revision"], "outcome": "approved",
+        "actor": "主管", "reason": "兩位評審一致"}, headers=ROLE_AUTH["approver"])
+    assert sign.status_code == 200, sign.text
+
+    reviewer = _headers("reviewer_demo")
+    listed = client.get("/api/cases", headers=reviewer).json()
+    mine = next(item for item in listed if item["id"] == case["id"])
+    assert "weighted_total" in mine and mine["weighted_total"] is not None
+    released = client.get(f"/api/cases/{case['id']}", headers=reviewer).json()
+    assert len(released["scores"]) == 2
+    assert released["assessment"]["weighted_total"] is not None
+
+
+def test_remote_reviewer_cannot_bulk_overwrite_scores(tmp_path, monkeypatch):
+    """遠端模式：批量 PUT 不再是評審的覆寫通道，三閘（指派/申報/未迴避）不可繞過。"""
+    from kkg.serve import RuntimeConfig
+
+    monkeypatch.setenv("GRANTFLOW_BOOTSTRAP_PASSWORD", "admin-pass-123")
+    runtime = RuntimeConfig(host="0.0.0.0", allowed_hosts=("testserver",))
+    client = TestClient(app.create_app(tmp_path / "cases.sqlite3", runtime=runtime),
+                        client=("198.51.100.7", 41000))
+    client.headers.update(_headers("admin", "admin-pass-123"))
+    client.app.state.auth.create_account("rev1", "評審一", "rev-pass-1", role="reviewer")
+
+    case = _submit(client, "REMOTE-1", "remote@example.test")
+    criteria = {item["name"]: item["max_score"] for item in
+                next(program["criteria"] for program in client.get("/api/programs").json()
+                     if program["program_id"] == case["program_id"])}
+    assigned = client.post(f"/api/cases/{case['id']}/assignments", json={
+        "revision": case["revision"], "reviewer_id": "rev1"})
+    assert assigned.status_code == 200, assigned.text
+    reviewer = _headers("rev1", "rev-pass-1")
+    revision = assigned.json()["revision"]
+
+    bulk = client.put(f"/api/cases/{case['id']}/scores", json={
+        "revision": revision,
+        "scores": [{"reviewer": f"Reviewer {letter}", "criteria": criteria}
+                   for letter in ("A", "B")]}, headers=reviewer)
+    assert bulk.status_code == 422, bulk.text           # 不可批量覆寫
+    before = client.put(f"/api/cases/{case['id']}/scores", json={
+        "revision": revision, "scores": [{"reviewer": "甲", "criteria": criteria}]}, headers=reviewer)
+    assert before.status_code == 422, before.text       # 未申報 → 拒收
+    declared = client.post(f"/api/cases/{case['id']}/conflict", json={
+        "revision": revision, "has_conflict": False}, headers=reviewer)
+    assert declared.status_code == 200, declared.text
+    submitted = client.put(f"/api/cases/{case['id']}/scores", json={
+        "revision": declared.json()["revision"],
+        "scores": [{"reviewer": "乙", "criteria": criteria}]}, headers=reviewer)
+    assert submitted.status_code == 200, submitted.text
+    stored = client.get(f"/api/cases/{case['id']}").json()["scores"]
+    assert len(stored) == 1
+    assert stored[0]["reviewer_id"] == "rev1"           # 姓名被服務端身份覆寫
+    assert stored[0]["reviewer"] == "評審一"
+
+
+def test_legacy_case_without_assignments_is_not_visible_to_reviewer(tmp_path):
+    """升級前的舊個案沒有 assignments 鍵：等同未指派，評審不可讀取。"""
+    from kkg.storage import CaseStore
+
+    database = tmp_path / "cases.sqlite3"
+    client = _client(database)
+    case = _submit(client, "SCOPE-6", "legacy@example.test")
+    store = CaseStore(database)
+    with store.transaction(write=True) as connection:
+        legacy = store.get(connection, case["id"])
+        legacy.pop("assignments", None)
+        store.update(connection, legacy)
+
+    reviewer = _headers("reviewer_demo")
+    assert client.get("/api/cases", headers=reviewer).json() == []
+    assert client.get(f"/api/cases/{case['id']}", headers=reviewer).status_code == 403
+    # 經辦讀取不受影響（歷史個案仍可查閱與導出）。
+    assert client.get(f"/api/cases/{case['id']}").status_code == 200
