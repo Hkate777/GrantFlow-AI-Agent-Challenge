@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 
 from .models import DocType
-from .timezone import valid_zone
+from .timezone import DEFAULT_ZONE, valid_zone
 
 
 PROGRAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
@@ -59,7 +59,7 @@ class Program:
     program_id: str
     name: str
     deadline: str = ""
-    timezone: str = "Asia/Hong_Kong"     # 截止判定的權威時區（IANA）
+    timezone: str = DEFAULT_ZONE         # 截止判定的權威時區（IANA）
     required_docs: list[RequiredDoc] = field(default_factory=list)
     required_fields: list[RequiredField] = field(default_factory=list)
     criteria: list[ReviewCriterion] = field(default_factory=list)
@@ -76,7 +76,7 @@ class Program:
         # 預設時區不參與版本雜湊：否則新增 timezone 欄位會令所有既有計劃一夕變成
         # 「規則已更新」，而原本就是香港時區的計劃其實沒有任何改變。非預設時區
         # 仍會改變版本——那確實改變了截止判定的政策。
-        if payload.get("timezone") == "Asia/Hong_Kong":
+        if payload.get("timezone") == DEFAULT_ZONE:
             payload.pop("timezone", None)
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:16]
@@ -88,7 +88,7 @@ class Program:
             program_id=data["program_id"],
             name=data["name"],
             deadline=data.get("deadline", ""),
-            timezone=data.get("timezone", "Asia/Hong_Kong"),
+            timezone=data.get("timezone", DEFAULT_ZONE),
             required_docs=[RequiredDoc(**rule) for rule in data.get("required_docs", [])],
             required_fields=[RequiredField(**rule) for rule in data.get("required_fields", [])],
             criteria=[ReviewCriterion(**rule) for rule in data.get("criteria", [])],
@@ -160,7 +160,7 @@ class Program:
                 program_id=raw["program_id"],
                 name=raw["name"],
                 deadline=deadline.isoformat() if isinstance(deadline, date) else deadline,
-                timezone=raw.get("timezone", "Asia/Hong_Kong"),
+                timezone=raw.get("timezone", DEFAULT_ZONE),
                 required_docs=[RequiredDoc(**rule) for rule in raw.get("required_docs", [])],
                 required_fields=[RequiredField(**rule) for rule in raw.get("required_fields", [])],
                 criteria=[ReviewCriterion(**rule) for rule in raw.get("criteria", [])],

@@ -234,7 +234,8 @@ ROLE_ASSIGN = ("operator",)   # P1-04：評審指派（經辦）
 ROLE_SIGN = ("approver",)
 ROLE_PROJECT = ("finance",)
 
-RECEIPT_NOTE = "本回執只確認系統已收到申請，不代表受理、通過或資助承諾；正式結果由授權人簽發。"
+RECEIPT_NOTE = ("本回執只確認系統已收到申請，不代表受理、通過或資助承諾；正式結果由授權人簽發。"
+                "截止判定按下載時的計劃設定計算；收件時刻與時區以本回執所示為準。")
 
 
 def _blind(detail: dict, identity: Identity) -> dict:

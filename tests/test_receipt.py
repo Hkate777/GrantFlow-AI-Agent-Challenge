@@ -75,6 +75,16 @@ def _set_received_at(database, case_id, value):
         store.update(connection, case)
 
 
+def test_receipt_id_uses_plan_timezone_date_for_utc_evening(tmp_path, monkeypatch):
+    """R1 的固定時鐘版本：UTC 傍晚收件（港區已跨日）時，編號日期段須用當地日期。"""
+    fixed = "2026-11-23T17:30:00+00:00"          # 香港時間 2026-11-24 01:30
+    monkeypatch.setattr("kkg.workspace._now", lambda: fixed)
+    client = _client(tmp_path / "cases.sqlite3")
+    case = _submit(client, "RCPT-TZID")
+    assert case["intake"]["receipt_id"].split("-")[1] == "20261124"
+    assert case["deadline"]["received_local_date"] == "2026-11-24"
+
+
 def test_receipt_is_recorded_with_program_timezone(tmp_path):
     client = _client(tmp_path / "cases.sqlite3")
     case = _submit(client)
@@ -226,6 +236,8 @@ def test_default_timezone_does_not_change_rule_version(tmp_path):
     expected = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True)
                               .encode("utf-8")).hexdigest()[:16]
     assert program.rule_version == expected
+    # 釘住字面值：示範計劃定義若有意義改動，此行與規則版本必須同步更新。
+    assert program.rule_version == "2d99161fbd79c211"
 
     configs = tmp_path / "configs"
     _write_program(configs, "America/New_York")
