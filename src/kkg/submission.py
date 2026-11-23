@@ -144,6 +144,18 @@ def read_message(raw: bytes) -> tuple[dict, list[tuple[str, bytes]]]:
     return metadata, files
 
 
+def message_id_of(raw: bytes) -> str:
+    """讀取郵件的 Message-ID 作收件回執的來源識別（P0-05）；缺失時回空字串。"""
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise ValueError("郵件檔案大小超出上限。")
+    try:
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+    except (ValueError, TypeError):
+        return ""
+    value = message.get("Message-ID") or message.get("Message-Id") or ""
+    return str(value).strip()[:300]
+
+
 def load_application(folder: Path, default_program: str = "") -> Application:
     source = folder / "meta.json"
     if source.is_file():

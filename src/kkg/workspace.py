@@ -21,6 +21,7 @@ from .program import Program
 from .review import aggregate, assess, followup_todos, result_notice
 from .storage import CaseStore, WorkspaceConflict
 from .submission import application_from, attachment_key, fingerprint, parse_attachments, safe_filename
+from .timezone import local_date
 from .track import Disbursement, PeriodicReport, project_status
 
 
@@ -56,6 +57,44 @@ def _project(data: dict) -> tuple[list[Milestone], list[PeriodicReport], list[Di
     return ([Milestone(**item) for item in data["milestones"]],
             [PeriodicReport(**item) for item in data["periodic_reports"]],
             [Disbursement(**item) for item in data["disbursements"]])
+
+
+def _received_local_date(case: dict, program: Program | None) -> date | None:
+    """服務端收件時刻換算成計劃時區的當地日期（截止判定的權威口徑）。"""
+    try:
+        received = datetime.fromisoformat(case.get("received_at") or "")
+    except ValueError:
+        return None
+    if received.tzinfo is None:
+        received = received.replace(tzinfo=timezone.utc)
+    return local_date(received, program.timezone if program else "")
+
+
+def _deadline_view(case: dict, program: Program | None) -> dict:
+    """回執用的截止判定：due、計劃時區、當地收件日期與狀態。"""
+    due = program.deadline if program else ""
+    zone = program.timezone if program else ""
+    local = _received_local_date(case, program)
+    view = {"due": due, "timezone": zone,
+            "received_local_date": local.isoformat() if local else "", "state": "no_deadline"}
+    if not due:
+        return view
+    if local is None:
+        view["state"] = "unknown"
+        return view
+    view["state"] = "late" if local > date.fromisoformat(due) else "on_time"
+    return view
+
+
+def _intake_view(case: dict, program: Program | None) -> dict:
+    """收件回執：新個案用入庫時保存的 intake；升級前的舊個案給推導回執。"""
+    intake = case.get("intake")
+    if isinstance(intake, dict) and intake.get("receipt_id"):
+        return intake
+    return {"receipt_id": f"LEGACY-{str(case.get('id', ''))[:8].upper()}",
+            "channel": case.get("channel", ""), "received_at": case.get("received_at", ""),
+            "timezone": program.timezone if program else "",
+            "digest": case.get("receipt", ""), "message_id": "", "legacy": True}
 
 
 def mask_foreign_app_ids(rows: list[dict], app_id: str) -> list[dict]:
@@ -101,11 +140,22 @@ class Workspace:
         return extracted
 
     def _new_case(self, app: Application, channel: str, digest: str,
-                  scores: list[ReviewScore] | None = None, *, actor: str | None = None) -> dict:
+                  scores: list[ReviewScore] | None = None, *, actor: str | None = None,
+                  message_id: str = "") -> dict:
         program = self.program(app.program)
+        received_at = _now()
+        intake = {
+            # 回執編號由「收件日期 + 內容摘要」決定：同一份申請重送可重現同一編號。
+            "receipt_id": f"GF-{received_at[:10].replace('-', '')}-"
+                          f"{hashlib.sha256(digest.encode('utf-8')).hexdigest()[:8].upper()}",
+            "channel": channel, "received_at": received_at,
+            "timezone": program.timezone, "digest": digest,
+            "message_id": (message_id or "").strip()[:300],
+        }
         case = {
             "id": uuid.uuid4().hex, "application": asdict(app), "channel": channel,
-            "received_at": _now(), "revision": 1, "receipt": digest,
+            "received_at": received_at, "revision": 1, "receipt": digest,
+            "intake": intake,  # 收件回執（P0-05）：渠道、服務端時刻、計劃時區、原文識別
             "rule_version": program.rule_version, "extracted": self._prepare(app, program),
             "program_snapshot": asdict(program),
             "assignments": [],  # P1-04：評審指派（非空列表即工作流個案；舊個案無此鍵，走純評分計數）
@@ -165,14 +215,12 @@ class Workspace:
         if case["rule_version"] != program.rule_version:
             findings.append(Finding(FindingType.ELIGIBILITY, Severity.WARNING, "計劃規則已更新，請按新規則覆核。",
                                     source="rule_version", needs_human=True))
-        # 截止時間以服務端收件時間為準（缺陷修復：不再依賴申請人自報的 submitted_at）。
-        try:
-            received_dt = datetime.fromisoformat(case.get("received_at") or "")
-        except ValueError:
-            received_dt = None
-        if program.deadline and received_dt and received_dt.astimezone().date() > date.fromisoformat(program.deadline):
+        # 截止時間以服務端收件時刻、按計劃時區換算的當地日期為準
+        # （缺陷修復：不再依賴申請人自報的 submitted_at，也不再沿用主機時區）。
+        received_local = _received_local_date(case, program)
+        if program.deadline and received_local and received_local > date.fromisoformat(program.deadline):
             findings.append(Finding(FindingType.ELIGIBILITY, Severity.ERROR,
-                                    f"服務端收件時間 {received_dt.astimezone().date().isoformat()} 已超過計劃截止日期 "
+                                    f"服務端收件時間 {received_local.isoformat()}（{program.timezone}）已超過計劃截止日期 "
                                     f"{program.deadline}，須人工裁定是否受理。",
                                     source="deadline", needs_human=True))
         rows = [asdict(finding) for finding in findings]
@@ -203,6 +251,8 @@ class Workspace:
             "id": case["id"], "app_id": app["app_id"], "program_id": app["program"], "title": app["title"],
             "applicant": app["applicant"], "email": app["email"], "team": app["team"], "fields": app["fields"],
             "channel": case["channel"], "revision": case["revision"], "received_at": case["received_at"],
+            "intake": _intake_view(case, program),
+            "deadline": _deadline_view(case, program),
             "rule_version": (decision["rule_version"] if decision else
                              program.rule_version if program else case["rule_version"]),
             "documents": [{key: doc[key] for key in ("name", "doc_type", "error")} for doc in app["docs"]],
@@ -312,7 +362,7 @@ class Workspace:
         return gated
 
     def submit(self, metadata: dict, files: list[tuple[str, bytes]], channel: str,
-               *, actor: str | None = None) -> dict:
+               *, actor: str | None = None, message_id: str = "") -> dict:
         digest = fingerprint(metadata, files)
         app = application_from(metadata, [], fallback_id=f"APP-{digest[:12].upper()}", require_identity=True)
         self.program(app.program)
@@ -323,7 +373,7 @@ class Workspace:
                 raise WorkspaceConflict("此計劃已有相同申請編號，請在現有個案補交或更正。")
             return self.get(previous["id"])[0]
         app.docs = parse_attachments(files)
-        case = self._new_case(app, channel, digest, actor=actor)
+        case = self._new_case(app, channel, digest, actor=actor, message_id=message_id)
         with self.store.transaction(write=True) as connection:
             previous = self.store.find(connection, app.program, app.app_id)
             if previous is None:

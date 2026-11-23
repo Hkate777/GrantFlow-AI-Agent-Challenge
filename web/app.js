@@ -133,6 +133,35 @@ function timeText(value) {
   return Number.isNaN(date.valueOf()) ? value : dateTime.format(date);
 }
 
+// P0-05 收件回執：收件時刻按「計劃時區」呈現（不同時區的當地日期可能不同）。
+function receiptTime(intake) {
+  const value = intake?.received_at;
+  if (!value) return "—";
+  const zone = intake?.timezone || "Asia/Hong_Kong";
+  const at = new Date(value);
+  if (Number.isNaN(at.valueOf())) return value;
+  try {
+    return `${new Intl.DateTimeFormat("zh-HK", {
+      dateStyle: "medium", timeStyle: "short", timeZone: zone,
+    }).format(at)}（${zone}）`;
+  } catch {
+    return timeText(value);
+  }
+}
+
+const deadlineLabels = {
+  on_time: "截止前收到", late: "已過截止日",
+  no_deadline: "計劃未設定截止日", unknown: "無法判定收件日期",
+};
+
+function deadlineText(deadline) {
+  if (!deadline) return "—";
+  const label = deadlineLabels[deadline.state] || deadline.state || "—";
+  return deadline.due
+    ? `${label}（截止 ${deadline.due}，${deadline.timezone || "未設定時區"}）`
+    : label;
+}
+
 function numberText(value) {
   return typeof value === "number" && Number.isFinite(value) ? decimal.format(value) : "—";
 }
@@ -519,7 +548,9 @@ function overviewView(record, program) {
   const fields = Object.entries(record.fields || {}).filter(([key, value]) => key !== "email" || value !== record.email);
   const basic = [
     ["申請機構／人", record.applicant], ["聯絡電郵", record.email], ["團隊成員", record.team],
-    ["收件時間（香港）", timeText(record.received_at)], ["收件渠道", channelText(record.channel)],
+    ["回執編號", record.intake?.receipt_id || "—"],
+    ["收件時間（計劃時區）", receiptTime(record.intake)], ["收件渠道", channelText(record.channel)],
+    ["截止判定", deadlineText(record.deadline)],
     ["規則版本", record.rule_version], ...fields.map(([key, value]) => [fieldLabels.get(key) || key, value]),
   ];
   const materialAction = !isFinal(record) && (!state.me || ["operator", "admin"].includes(state.me.role))
@@ -882,7 +913,9 @@ function renderCase(focus = false) {
   const header = el("header", "page-heading case-heading",
     el("div", "case-heading-main", el("p", "heading-meta", el("span", "id-text", record.app_id), el("span", "hint", program?.name || record.program_id)),
       el("h1", "", record.title || "未命名申請"), record.applicant ? el("p", "muted", record.applicant) : null),
-    link("下載評審包", `${casePath(record.id)}/pack`, "button secondary", "download"));
+    el("div", "actions",
+      link("下載回執", `${casePath(record.id)}/receipt?format=text`, "button secondary", "download"),
+      link("下載評審包", `${casePath(record.id)}/pack`, "button secondary", "download")));
   const holds = [...new Set(assessment.holds || [])];
   const statusbar = el("div", "case-statusbar",
     el("div", "status-line", el("span", "status-label", "個案狀態"), statusBadge(assessment.status)),

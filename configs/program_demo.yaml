@@ -2,6 +2,8 @@
 program_id: HK-ACC-2027
 name: "香港創科加速計劃2027（示範配置）"
 deadline: "2027-01-03"
+# 截止判定的權威時區（IANA）：同一瞬間各地日期可能不同，收件時間以此時區換算。
+timezone: Asia/Hong_Kong
 
 # 必填表單字段
 required_fields:

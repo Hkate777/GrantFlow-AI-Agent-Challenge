@@ -39,7 +39,8 @@ from kkg import script as script_std
 from kkg.serve import (IPReputation, RateLimiter, RuntimeConfig,
                        apply_security_headers, client_ip, security_event)
 from kkg.storage import CaseStore, MissingCase, WorkspaceConflict
-from kkg.submission import MAX_FILES, MAX_FILE_BYTES, MAX_METADATA_BYTES, MAX_UPLOAD_BYTES, read_message, read_metadata
+from kkg.submission import (MAX_FILES, MAX_FILE_BYTES, MAX_METADATA_BYTES, MAX_UPLOAD_BYTES,
+                            message_id_of, read_message, read_metadata)
 from kkg.summarize import reviewer_pack
 from kkg.track import Disbursement, PeriodicReport, management_report
 from kkg.workspace import Workspace, mask_foreign_app_ids
@@ -232,6 +233,8 @@ ROLE_RESOLVE = ("operator",)
 ROLE_ASSIGN = ("operator",)   # P1-04：評審指派（經辦）
 ROLE_SIGN = ("approver",)
 ROLE_PROJECT = ("finance",)
+
+RECEIPT_NOTE = "本回執只確認系統已收到申請，不代表受理、通過或資助承諾；正式結果由授權人簽發。"
 
 
 def _blind(detail: dict, identity: Identity) -> dict:
@@ -435,8 +438,9 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
             if not upload.filename.casefold().endswith(".eml"):
                 raise ValueError("請選擇 .eml 郵件檔。")
         metadata, files = await run_in_threadpool(read_message, raw)
+        message_id = await run_in_threadpool(message_id_of, raw)
         return await run_in_threadpool(workspace.submit, metadata, files, "email",
-                                       actor=identity.display_name)
+                                       actor=identity.display_name, message_id=message_id)
 
     @api.put("/api/cases/{case_id}/materials")
     async def amend(case_id: str, request: Request,
@@ -588,6 +592,54 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         report_text = management_report(app.app_id, app.title, milestones, reports, disbursements=payments)
         safe_report, _ = gate_text(report_text)
         return safe_report
+
+    @api.get("/api/cases/{case_id}/receipt")
+    def receipt(case_id: str, format: Literal["json", "text"] = "json",
+                identity: Identity = Depends(_require_identity)):
+        """收件回執（P0-05）：確認系統已收到申請，並按計劃時區核對截止狀態。
+
+        回執不代表受理、通過或資助承諾；正式結果仍由授權人簽發。升級前的舊個案
+        沒有 `intake` 記錄，回執由既有收件欄位推導並標示 legacy。
+        """
+        detail, _app = workspace.get(case_id)
+        _require_case_access(detail, identity)  # P0-03：個案級授權
+        intake, deadline = detail["intake"], detail["deadline"]
+        payload = {
+            "receipt_id": intake["receipt_id"], "app_id": detail["app_id"],
+            "program_id": detail["program_id"], "title": detail["title"],
+            "applicant": detail["applicant"], "channel": intake["channel"],
+            "received_at": intake["received_at"], "timezone": intake["timezone"],
+            "digest": intake.get("digest", ""), "message_id": intake.get("message_id", ""),
+            "deadline": deadline, "legacy": bool(intake.get("legacy")),
+            "decision_outcome": (detail["decision"] or {}).get("outcome", ""),
+            "note": RECEIPT_NOTE,
+        }
+        if format == "text":
+            labels = {"on_time": "截止前收到", "late": "已過截止日",
+                      "no_deadline": "計劃未設定截止日", "unknown": "無法判定收件日期"}
+            # 只對申請人自由填寫的欄位去識別化；回執編號等結構化欄位原樣輸出
+            # （整份再過閘門會把 8 位日期誤判成電話而破壞回執編號）。
+            safe_title, _ = gate_text(str(detail["title"]))
+            safe_applicant, _ = gate_text(str(detail["applicant"]))
+            lines = [
+                f"# 收件回執 · {intake['receipt_id']}",
+                "",
+                f"- 申請編號：{detail['app_id']}",
+                f"- 資助計劃：{detail['program_id']}",
+                f"- 項目名稱：{safe_title}",
+                f"- 申請機構／人：{safe_applicant}",
+                f"- 收件渠道：{intake['channel']}",
+                f"- 服務端收件時間：{intake['received_at']}",
+                f"- 計劃時區：{intake['timezone'] or '（未設定）'}",
+                f"- 截止日期：{deadline['due'] or '（未設定）'}",
+                f"- 截止判定：{labels.get(deadline['state'], deadline['state'])}",
+            ]
+            if intake.get("legacy"):
+                lines.append("- 回執來源：由既有個案資料推導（升級前個案）")
+            lines += ["", RECEIPT_NOTE]
+            return PlainTextResponse("\n".join(lines), headers={
+                "Content-Disposition": f'attachment; filename="{intake["receipt_id"]}.txt"'})
+        return payload
 
     # Keep the existing read-only demo API available to earlier integrations.
     regions = Region.load_all(BASE / "configs" / "regions")

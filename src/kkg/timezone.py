@@ -73,3 +73,30 @@ def region_today(region: object | str | None) -> date:
         return today_in_zone(zone_for_region(region))
     zone = getattr(region, "timezone", "") or zone_for_region(getattr(region, "code", None))
     return today_in_zone(zone)
+
+
+def valid_zone(zone: object) -> bool:
+    """是否為可用的 IANA 時區名稱；極舊 Python 缺 zoneinfo 時不阻塞（視為可用）。"""
+    if not isinstance(zone, str) or not zone.strip():
+        return False
+    if ZoneInfo is None:
+        return True
+    try:
+        ZoneInfo(zone)
+        return True
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        return False
+
+
+def local_date(moment: datetime, zone: str | None) -> date:
+    """把某一瞬間換算成指定 IANA 時區的當地日期。
+
+    這是截止判定的權威口徑：同一瞬間在香港與紐約可能屬不同日期，
+    不能沿用伺服器本地時區。時區資料缺失或非法時降級為機器本地日期。
+    """
+    if ZoneInfo is not None and zone:
+        try:
+            return moment.astimezone(ZoneInfo(zone)).date()
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            pass
+    return moment.astimezone().date()

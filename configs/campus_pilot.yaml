@@ -1,6 +1,7 @@
 program_id: HK-CAMPUS-2027
 name: 大學校園試點資助計劃
 deadline: '2027-03-31'
+timezone: Asia/Hong_Kong   # 截止判定的權威時區（IANA）
 budget_cap: 200000
 min_reviewers: 2   # 可簽發所需的最低有效評審人數
 pass_threshold: 70

@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 from .models import DocType
+from .timezone import valid_zone
 
 
 PROGRAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
@@ -58,6 +59,7 @@ class Program:
     program_id: str
     name: str
     deadline: str = ""
+    timezone: str = "Asia/Hong_Kong"     # 截止判定的權威時區（IANA）
     required_docs: list[RequiredDoc] = field(default_factory=list)
     required_fields: list[RequiredField] = field(default_factory=list)
     criteria: list[ReviewCriterion] = field(default_factory=list)
@@ -80,6 +82,7 @@ class Program:
             program_id=data["program_id"],
             name=data["name"],
             deadline=data.get("deadline", ""),
+            timezone=data.get("timezone", "Asia/Hong_Kong"),
             required_docs=[RequiredDoc(**rule) for rule in data.get("required_docs", [])],
             required_fields=[RequiredField(**rule) for rule in data.get("required_fields", [])],
             criteria=[ReviewCriterion(**rule) for rule in data.get("criteria", [])],
@@ -100,6 +103,8 @@ class Program:
             raise ValueError("name 必須是非空白的計劃名稱。")
         if self.deadline:
             date.fromisoformat(self.deadline)
+        if not valid_zone(self.timezone):
+            raise ValueError("timezone 必須是有效的 IANA 時區名稱（例如 Asia/Hong_Kong）。")
         _number(self.pass_threshold, "pass_threshold", lower=0, upper=100)
         _number(self.divergence_threshold, "divergence_threshold", lower=0, upper=100)
         if type(self.min_reviewers) is not int or self.min_reviewers < 1:
@@ -149,6 +154,7 @@ class Program:
                 program_id=raw["program_id"],
                 name=raw["name"],
                 deadline=deadline.isoformat() if isinstance(deadline, date) else deadline,
+                timezone=raw.get("timezone", "Asia/Hong_Kong"),
                 required_docs=[RequiredDoc(**rule) for rule in raw.get("required_docs", [])],
                 required_fields=[RequiredField(**rule) for rule in raw.get("required_fields", [])],
                 criteria=[ReviewCriterion(**rule) for rule in raw.get("criteria", [])],
