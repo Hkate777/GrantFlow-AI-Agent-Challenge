@@ -138,6 +138,7 @@ pending_deliberation（待複議）
   → needs_materials（待補件）
   → needs_compliance（資格待核）
   → invalid_scores（評分待更正）
+  → pending_assignment（待指派評審）
   → pending_scores（待評分）
   → insufficient_reviews（評審人數不足）
   → needs_review（待人工覆核）
@@ -153,6 +154,8 @@ pending_deliberation（待複議）
 4. **程序快照隨案**：個案保存 `program_snapshot`，`sign()` 時把簽發版本寫入 decision；配置更新或移除後，歷史個案的評審包仍按簽發時規則重建，避免「V1 清單配 V2 評估」。
 5. **版本號防衝突**：每次操作帶 `revision`，過期操作被拒絕；`amend()` 補件會清空舊評分與複議記錄，避免舊分數套新資料。
 6. **`auto` 恆本地**：`get_llm('auto')` 永遠用 MockLLM；外部模型須顯式指定 `--llm` 且環境有密鑰，Web 預設不出境。
+
+**評審獨立性與授權邊界（P1-04 / P0-03）**：個案級指派是評審工作的前提——經辦經 `POST /api/cases/{id}/assignments` 指派啟用中的 reviewer 賬號；被指派評審先經 `POST /conflict` 申報利益衝突（申報有衝突即迴避並移除其已有評分），再經 `POST /scores` 提交**本人**那一行（服務端強制評委名=登入賬號、按 `reviewer_id` upsert，未指派/未申報/已迴避一律 422）。`app._blind()` 在簽發前把評審視圖投影為「只看自己的評分與 status/holds/todos」，列表隱去加權總分、評審包 `review.json` 同樣盲評，簽發後解除。讀取側另有個案級授權（`app._require_case_access`）：reviewer 角色的詳情、評審包、可追溯物料與管理報告一律要求「本人被指派且未迴避」，列表以 `CaseStore.assigned_ids` 過濾並同步 `total`；經辦/主管/財務/admin 維持機構內部讀取範圍。遠端模式下評審不可使用批量 `PUT /scores`（改走身份綁定單行 upsert），避免整批覆寫繞過三閘。批次發現（重複/離羣）按**計劃全集**以 `CaseStore.briefs` 的 JSON 投影計算，列表任一頁、詳情與評審包對同一案的狀態與阻塞項必須一致。
 
 ## 6. 擴展點
 
