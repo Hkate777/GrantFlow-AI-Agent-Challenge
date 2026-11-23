@@ -216,7 +216,8 @@ class Workspace:
         items = [
             {**{key: case[key] for key in fields}, **{key: case["application"][key] for key in app_fields},
              "program_id": case["application"]["program"],
-             "status": assessment["status"], "weighted_total": assessment["weighted_total"]}
+             "status": assessment["status"], "holds": assessment["holds"],
+             "weighted_total": assessment["weighted_total"]}
             for case in records for assessment, _, _ in [self._evaluate(case, batch)]
         ]
         if limit is None:
@@ -323,7 +324,6 @@ class Workspace:
                 raise WorkspaceConflict("結果已簽發，評審記錄已鎖定。")
             if post_award and (not case["decision"] or case["decision"]["outcome"] != "approved"):
                 raise WorkspaceConflict("請先簽發通過結果，再更新項目台帳。")
-            records = self.store.list(connection, case["application"]["program"])
             batch = self._batch_findings(connection, {case["application"]["program"]})
             operation(case, batch)
             case["revision"] += 1

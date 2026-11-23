@@ -10,7 +10,7 @@
 >
 > **最新進度（2026-11-22，P1-04 評審獨立性工作流）**：個案級**評審指派**（經辦）→ **利益衝突申報**（有衝突即迴避並移除其評分，審計留痕）→ **身份綁定的獨立評分**（`POST /scores` 服務端強制評委名=登入賬號、按 `reviewer_id` upsert）→ **盲評投影**（評審簽發前只見自己的評分與狀態，簽發後解除）→ 新狀態 **`pending_assignment`（待指派評審）**；批量評分 PUT 保留為本機演示/管理員更正通道（遠端模式本就強制綁定）。新增演示賬號 `reviewer2_demo`（評審乙，僅本機演示模式，舊安裝冪等補建）。前端按角色顯隱（我的評審任務/指派面板/申報表單），服務端始終為硬閘。移植說明：本輪在隊友重寫後的 `main` 之上落實，沿用其 `reviewer_id` 命名與遠端/演示雙模式設計。
 >
-> **最新進度（2026-11-23，企業級硬化批次）**：①**個案級授權**（P0-03 代碼側）——`reviewer` 角色的列表只回本人「已指派且未迴避」個案（分頁 `total` 同步），詳情/評審包/可追溯物料/管理報告一律 403；**遠端模式**下評審的批量 `PUT /scores` 改走身份綁定**單行 upsert**（不可整批覆寫、不可繞過指派→申報→評分三閘），admin 仍可更正。②**跨頁狀態一致**（P0-10 代碼側）——批次發現（重複/離羣）改按**計劃全集**以 SQLite JSON 投影計算，列表任一頁、詳情與評審包對同一案的 `status`/`holds` 完全一致（修復前分頁會出現「列表待簽發、詳情待人工覆核」）。③**P1-05 簽發 UI 明示**——新增「簽發要求」面板（評委最低人數／已指派未迴避／已提交評分，未達標說明尚欠幾人）。④**P0-08 遷移工具**——`scripts/migrate_cases.py` 回填舊個案 `program_snapshot`（dry-run 預設、自動備份、單一交易、冪等、缺計劃跳過）。⑤**P1-16 基礎**——真實瀏覽器 E2E（Playwright）覆蓋登入→收件→指派→申報→評分→覆核→簽發→解盲全流程。⑥順手修復 3 個實測 UI 缺陷：指派表單 `[object Promise]` 阻斷、簽發後前端未解盲、待辦事項重複前綴。
+> **最新進度（2026-11-23，企業級硬化批次）**：①**個案級授權**（P0-03 代碼側）——`reviewer` 角色的列表只回本人「已指派且未迴避」個案（分頁 `total` 同步），詳情/評審包/可追溯物料/管理報告一律 403；**遠端模式**下評審的批量 `PUT /scores` 改走身份綁定**單行 upsert**（不可整批覆寫、不可繞過指派→申報→評分三閘），admin 仍可更正。②**跨頁狀態一致**（P0-10 代碼側）——批次發現（重複/離羣）改按**計劃全集**以 SQLite JSON 投影計算，列表任一頁、詳情與評審包對同一案的 `status`/`holds` 完全一致（列表項亦回傳 `holds` 供核對；修復前分頁會出現「列表待簽發、詳情待人工覆核」）。③**P1-05 簽發 UI 明示**——新增「簽發要求」面板（評委最低人數／已指派未迴避／已提交評分，按評審身份去重，未達標說明尚欠幾人與其他待處理事項）。④**P0-08 遷移工具**——`scripts/migrate_cases.py` 回填舊個案 `program_snapshot`（dry-run 預設、自動備份、單一交易、冪等、缺計劃跳過）。⑤**P1-16 基礎**——真實瀏覽器 E2E（Playwright）覆蓋登入→收件→指派→申報→評分→覆核→簽發→解盲全流程。⑥修復 3 個實測 UI 缺陷：指派表單 `[object Promise]` 阻斷、簽發後前端未解盲、待辦事項重複前綴。⑦**獨立驗收後的補修**：1 個 high（`/traceability` 的確定性評分以全部評分為樣本，會把首位評審的逐維度原始分回給另一名評審 → 已改為簽發前只採本人評分行）、3 個 medium（本機批量評分回應未盲評、跨個案查重外洩其他申請編號、同名評審賬號令個案卡在 `invalid_scores`）、4 個 low（簽發要求面板按行數計人、審計標籤缺遷移事件、`_edit` 死碼、列表不帶 holds）均已修並補回歸。
 
 ---
 
@@ -22,7 +22,7 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 
 | 項目 | 現況 |
 |---|---|
-| 測試 | **228 passed + 9 skipped**（本機缺 opencc 部分；`python -m pytest tests -q`；唯一失敗為 vault 檔案權限位的 Windows 環境差異，與改動無關。含 P1-04 `tests/test_assignments.py`、本輪新增 `test_case_scope.py`／`test_page_consistency.py`／`test_storage_projection.py`／`test_migration.py`，以及默認 skip 的真實瀏覽器 `test_browser_e2e.py`） |
+| 測試 | **231 passed + 9 skipped**（本機缺 opencc 部分；`python -m pytest tests -q`；唯一失敗為 vault 檔案權限位的 Windows 環境差異，與改動無關。含 P1-04 `tests/test_assignments.py`、本輪新增 `test_case_scope.py`／`test_page_consistency.py`／`test_storage_projection.py`／`test_migration.py`，以及默認 skip 的真實瀏覽器 `test_browser_e2e.py`） |
 | 語言檢查 | 通過（OpenCC `s2hk` 警告模式；`data/demo` 舊簡體輸入已豁免；本輪新增檔案只觸發「查閱→查閲」同類誤判） |
 | Web 冒煙 | `/`、`app.js`、`styles.css`、`/api/program`、`/api/regions`、`/api/cases` 全 200 |
 | 兩線整合 | **已完成**：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
@@ -121,7 +121,7 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 5. **`min_reviewers` 兩個內置計劃均已設 2**：新建計劃 YAML 亦應設定（低於人數產生 `insufficient_reviews` hold，簽發被擋）。簽發時 decision 內保存 `program_snapshot` 鎖定規則版本——歷史包對應簽發時規則，避免「舊結果配新維度」。
 6. **舊簡體輸入是語義夾具**：`data/demo/applications/app002`（簡體附件 vs 繁體表單 = 跨源矛盾發現的來源）與 `reviews_demo.json`（簡體 criteria 鍵兼容）**不得轉繁**；語言檢查的豁免清單/警告模式即為此服務。
 7. **評審獨立性三閘（P1-04）**：① 評審只可經 `POST /scores` 提交**本人**那一行（服務端綁定 `reviewer_id`，未指派/未申報/已迴避一律 422）；② 申報利益衝突即迴避並**移除其已有評分**（審計留痕），活躍指派不足 `min_reviewers` 時個案回到待指派、須經辦替補；③ **盲評投影** `_blind()`：reviewer 角色在簽發前不見他人評分/加權總分/分歧，簽發後解除。批量 `PUT /scores` 保留為本機演示（遠端模式本就綁定身份）與 admin 更正通道。改評分相關代碼時，這三閘與 `tests/test_assignments.py` 必須同步守住。
-8. **個案級授權與跨頁狀態一致（2026-11-23）**：評審角色的列表/詳情/評審包/可追溯/管理報告都以「本人被指派且未迴避」為前提（列表 `total` 為過濾後數；已迴避者立即失去讀取權），經辦/主管/財務/admin 維持機構內部讀取範圍。**遠端模式**評審的批量 `PUT /scores` 改走身份綁定單行 upsert（admin 例外），令三閘不可被批量覆寫繞過。批次發現（重複/離羣）改按**計劃全集**以 SQLite JSON 投影（`CaseStore.briefs`）計算，JSON1 缺失時退回載入過濾；任何一頁、詳情與評審包對同一案的 `status`/`holds` 必須相同——寫分頁測試時不得再以「只掃當前頁」為前提。
+8. **個案級授權與跨頁狀態一致（2026-11-23）**：評審角色的列表/詳情/評審包/可追溯/管理報告都以「本人被指派且未迴避」為前提（列表 `total` 為過濾後數；已迴避者立即失去讀取權），經辦/主管/財務/admin 維持機構內部讀取範圍。**遠端模式**評審的批量 `PUT /scores` 改走身份綁定單行 upsert（admin 例外），令三閘不可被批量覆寫繞過。批次發現（重複/離羣）改按**計劃全集**以 SQLite JSON 投影（`CaseStore.briefs`）計算，JSON1 缺失時退回載入過濾；任何一頁、詳情與評審包對同一案的 `status`/`holds` 必須相同（列表項已回傳 `holds` 供測試與隊列核對）——寫分頁測試時不得再以「只掃當前頁」為前提。評審見到的跨個案批次發現會把其他申請編號遮蔽為「另一宗申請」（詳情與 `findings.json` 同樣處理）；`/traceability` 的確定性評分在簽發前只採本人評分行，簽發後才解盲。本機演示模式的批量評分仍可寫入（既有示範/測試依賴），但**回應已走盲評投影**。
 9. **簽發 UI 與解盲時點**：評審在簽發前只見到自己的評分；簽發後列表、詳情、評審包與前端視圖一併解盲（前端 `reviewView` 以 `final` 切換視圖）。「簽發要求」面板只作提示（最低人數/已指派未迴避/已提交評分），服務端 holds 才是硬閘，不得據此放寬後端檢查。
 
 ---
@@ -140,7 +140,7 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 **提交規範**：commit 用繁體中文補英文前綴（`feat:`/`fix:`/`docs:`）；**禁止提交** `.env`、任何本地 DB（`output/` 已被忽略）、任何真實機構資料；改 `Program`/`check.py`/`review.py` 必須附全套測試與語言檢查結果。**推送前必先 `git fetch origin` 確認遠端 SHA**（見 §2 第 5 點教訓）；git 的 GnuTLS 後推送不穩時改用 GitHub Git Data API。`main` 已打 `v1.0.0`/`v1.1.0` tag——正式版本變更走 PR + 新 tag，不急於升版。
 
 **PR 檢查清單**：
-- [ ] `python -m pytest tests -q` 228 passed + 9 skipped（1 個 Windows 權限位失敗為已知環境差異）
+- [ ] `python -m pytest tests -q` 231 passed + 9 skipped（1 個 Windows 權限位失敗為已知環境差異）
 - [ ] `node --check web/app.js` 通過；涉及界面者另跑 `GRANTFLOW_E2E=1 python -m pytest tests/test_browser_e2e.py -q`
 - [ ] `scripts/check_language.py` 通過/無新增警告
 - [ ] CLI 煙測 + Web 冒煙各跑一次
@@ -159,6 +159,9 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 6. **時區近似**：截止比較用服務器本地時區的收件日期；正式機構部署應固定時區政策（審評 P0-05）。
 7. **真實瀏覽器 E2E 未接入 CI**：`tests/test_browser_e2e.py` 默認 skip，需 `GRANTFLOW_E2E=1` 且已安裝 playwright/Chromium 才跑；CI 需另加安裝步驟（P1-16 剩餘項）。
 8. **個案級授權目前只覆蓋 reviewer 角色**：operator/approver/finance 屬機構內部職責，仍是全庫讀取範圍；計劃成員資格與跨計劃隔離（P0-03 機構側）尚未實作。
+9. **本機演示模式的批量評分通道仍可寫入任意個案**：`PUT /scores` 只在 loopback 演示模式保留舊寫入行為（回應已盲評）；遠端模式強制身份綁定單行 upsert 與三閘。機構部署一律使用遠端模式。
+10. **盲評未過濾審計事件**：簽發前評審仍可在審計時間軸看到其他評審的姓名與「已提交評分」事件（不含分數）。若要更嚴格的盲評，需按角色過濾 audit 事件。
+11. **列表項已回傳 `holds`**（機構內部與評審皆可見；不含分數）。如日後要對評審隱藏阻塞集合，需在 `_blind` 另行投影並補測試。
 
 ---
 
@@ -220,7 +223,7 @@ configs/campus_pilot.yaml     校園試點計劃（第二套規則）
 configs/regions/*.yaml        15 地區配置
 web/                  前端（app.js/index.html/styles.css）
 scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填）
-tests/                228 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration；test_browser_e2e 默認 skip）
+tests/                231 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration；test_browser_e2e 默認 skip）
 docs/                 architecture.md / deployment.md / proposal-outline.md / RELEASE_NOTES_v1.0~v1.1
 Dockerfile / docker-compose.yml  非 root 容器、/data 持久卷、健康檢查
 deploy/               fly.toml / render.yaml 雲端部署範例
@@ -230,7 +233,7 @@ deploy/               fly.toml / render.yaml 雲端部署範例
 
 ## 10. 接手第一天建議
 
-1. `git switch main && git pull` → `python -m pytest tests -q`（應 228 passed + 9 skipped；vault 權限位 1 項為 Windows 已知差異）；異地啟動見 `docs/deployment.md`。
+1. `git switch main && git pull` → `python -m pytest tests -q`（應 231 passed + 9 skipped；vault 權限位 1 項為 Windows 已知差異）；異地啟動見 `docs/deployment.md`。
 2. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
 3. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。
 4. 讀 [全面審評與改進清單](<C:/Users/25345/Documents/New project/GrantFlow_全面审评与改进清单.md>) 的 P0 表，認領剩餘的人工項（OIDC/SSO、環境分離、備份演練）或 P0-08 遷移腳本。

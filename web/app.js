@@ -61,7 +61,7 @@ const auditLabels = {
   intake: "收件", imported: "匯入申請", demo_import: "匯入示範個案", materials_updated: "更新申請資料",
   scores_updated: "更新評分", scores_saved: "更新評分", resolution_recorded: "登記人工覆核",
   decision_recorded: "登記批核結果", decision_signed: "簽發批核結果", project_updated: "更新項目進度",
-  reviewer_assigned: "指派評審", conflict_declared: "利益申報",
+  reviewer_assigned: "指派評審", conflict_declared: "利益申報", snapshot_backfilled: "回填計劃快照（遷移）",
 };
 
 const state = {
@@ -653,9 +653,13 @@ function reviewerNotes(assessment) {
 // 後端本來已硬擋人數不足，但經辦／主管在界面上只見「不能批核」，不知道尚欠幾人。
 function signoffRequirement(record, program) {
   const minimum = Math.max(Number(program?.min_reviewers) || 1, 1);
-  const scored = (record.scores || []).filter((row) => row?.reviewer).length;
+  // 以評審身份去重：示範/舊個案可能有多行評分，行數不等於評審人數。
+  const submitted = new Set((record.scores || [])
+    .map((row) => String(row?.reviewer_id || row?.reviewer || "").trim()).filter(Boolean));
+  const scored = submitted.size;
   const active = (record.assignments || []).filter((row) => row.status !== "recused").length;
   const missing = Math.max(minimum - scored, 0);
+  const holds = assessmentFor(record).holds || [];
   const lines = [
     `評委最低人數：${minimum} 名。`,
     `已指派（未迴避）：${active} 名；已提交評分：${scored} 名。`,
@@ -667,9 +671,13 @@ function signoffRequirement(record, program) {
   } else {
     lines.push("評分人數已達最低要求。");
   }
-  const holds = assessmentFor(record).holds || [];
   if (!record.decision && holds.includes("pending_assignment")) {
     lines.push("仍有評審未指派，請先在「評審指派與利益申報」完成指派。");
+  }
+  const blocking = holds.filter(
+    (hold) => !["pending_assignment", "insufficient_reviews", "pending_scores"].includes(hold));
+  if (!record.decision && blocking.length) {
+    lines.push(`另有 ${blocking.length} 項待處理事項（見上方狀態列），完成後才可簽發。`);
   }
   return { minimum, scored, active, missing, text: lines.join(" ") };
 }
@@ -680,7 +688,8 @@ function signoffPanel(record, program) {
     return panel("簽發要求", el("p", "hint", requirement.text), badge("已簽發", "success"));
   }
   const met = !requirement.missing && requirement.active >= requirement.minimum;
-  return panel("簽發要求", el("p", "hint", requirement.text), badge(met ? "已達標" : "未達標", met ? "success" : "error"));
+  return panel("簽發要求", el("p", "hint", requirement.text),
+    badge(met ? "人數達標" : "人數未達標", met ? "success" : "error"));
 }
 
 async function reviewView(record, program) {

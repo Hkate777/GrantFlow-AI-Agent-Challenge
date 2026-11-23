@@ -90,11 +90,14 @@ def test_list_status_matches_detail_across_page_boundary(tmp_path):
     first = client.get("/api/cases", params={"limit": 2, "offset": 0}).json()
     second = client.get("/api/cases", params={"limit": 2, "offset": 2}).json()
     assert first["total"] == 3 and second["total"] == 3
-    listed = {item["id"]: item["status"] for item in first["items"] + second["items"]}
+    listed = {item["id"]: item for item in first["items"] + second["items"]}
     assert set(listed) == set(ids)
-    mismatched = {case_id: (status, detail[case_id]["status"])
-                  for case_id, status in listed.items() if status != detail[case_id]["status"]}
+    mismatched = {case_id: (item["status"], detail[case_id]["status"])
+                  for case_id, item in listed.items() if item["status"] != detail[case_id]["status"]}
     assert not mismatched, f"列表與詳情狀態不一致：{mismatched}"
+    # 阻塞項集合同樣一致：列表項現在回傳 holds，可與詳情逐項比對（不只 holds[0]）。
+    for case_id, item in listed.items():
+        assert set(item["holds"]) == set(detail[case_id]["holds"]), case_id
 
 
 def test_full_list_matches_detail(tmp_path):

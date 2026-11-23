@@ -102,7 +102,10 @@ def test_manual_approval_and_project_survive_restart(tmp_path):
         case = _upload(client).json()
         scored = _save_scores(client, case).json()
         assert scored["assessment"]["status"] == "awaiting_decision"
-        assert scored["assessment"]["notice"] is None
+        # P0-03：本機演示的批量評分通道回應已走盲評投影（不洩漏他人評分/加權總分），
+        # 「未簽發時無正式通知」改由經辦視圖核對。
+        assert "weighted_total" not in scored["assessment"]
+        assert client.get(f"/api/cases/{case['id']}").json()["assessment"]["notice"] is None
         url = f"/api/cases/{case['id']}"
         signed = client.post(url + "/decision", json={"revision": scored["revision"], "outcome": "approved",
                                                        "actor": "Officer", "reason": "Checked all source records"},

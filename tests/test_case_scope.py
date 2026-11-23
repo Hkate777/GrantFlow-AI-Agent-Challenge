@@ -223,6 +223,52 @@ def test_traceability_does_not_leak_other_reviewers_scores(tmp_path):
             for step in operator["deterministic_score"]["steps"]} == submitted_scores["reviewer_demo"]
 
 
+def test_local_bulk_score_response_is_blinded(tmp_path):
+    """本機演示模式保留批量通道，但回應不可洩漏他人評分（寫入通道的讀取外洩）。"""
+    client = _client(tmp_path / "cases.sqlite3")
+    case = _submit(client, "SCOPE-9", "bulk@example.test")
+    criteria = {item["name"]: item["max_score"] for item in
+                next(program["criteria"] for program in client.get("/api/programs").json()
+                     if program["program_id"] == case["program_id"])}
+    put = client.put(f"/api/cases/{case['id']}/scores", json={
+        "revision": case["revision"],
+        "scores": [{"reviewer": "Reviewer A", "criteria": criteria, "comment": "ok."}]},
+        headers=ROLE_AUTH["reviewer"])
+    assert put.status_code == 200, put.text
+    body = put.json()
+    assert "weighted_total" not in body["assessment"]     # 回應經盲評投影
+    assert body["scores"] == []                            # 該行不屬於登入者，不可見
+    # 寫入本身仍生效（既有演示行為），經辦視圖看得到。
+    assert len(client.get(f"/api/cases/{case['id']}").json()["scores"]) == 1
+
+
+def test_reviewer_cannot_see_other_case_ids_in_duplicate_findings(tmp_path):
+    """跨個案查重的其他申請編號不得外流給只被指派單一案的評審（詳情與評審包）。"""
+    client = _client(tmp_path / "cases.sqlite3")
+    first = _submit(client, "SCOPE-10A", "shared-scope@example.test")
+    second = _submit(client, "SCOPE-10B", "shared-scope@example.test")
+    _assign(client, first, "reviewer_demo")
+    reviewer = _headers("reviewer_demo")
+
+    detail = client.get(f"/api/cases/{first['id']}", headers=reviewer).json()
+    duplicates = [row for row in detail["findings"] if row["finding_type"] == "duplicate"]
+    assert duplicates, "前提：兩宗同電郵申請應觸發查重"
+    text = json.dumps(duplicates, ensure_ascii=False)
+    assert second["app_id"] not in text                   # 另一個個案編號被遮蔽
+    assert "另一宗申請" in text
+
+    pack = client.get(f"/api/cases/{first['id']}/pack", headers=reviewer)
+    assert pack.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(pack.content)) as archive:
+        findings_json = archive.read("findings.json").decode("utf-8")
+    assert second["app_id"] not in findings_json
+    assert "另一宗申請" in findings_json
+
+    # 經辦仍見完整的跨個案清單（機構內部查核需要）。
+    operator = json.dumps(client.get(f"/api/cases/{first['id']}").json()["findings"], ensure_ascii=False)
+    assert second["app_id"] in operator
+
+
 def test_legacy_case_without_assignments_is_not_visible_to_reviewer(tmp_path):
     """升級前的舊個案沒有 assignments 鍵：等同未指派，評審不可讀取。"""
     from kkg.storage import CaseStore

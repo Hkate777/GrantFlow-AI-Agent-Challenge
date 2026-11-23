@@ -294,6 +294,24 @@ def test_signed_pack_uses_sign_time_rule_version(tmp_path):
     assert "V1維度" not in checklist
     assert review["weighted_total"] is not None
 
+def test_aggregate_distinguishes_reviewers_with_same_display_name():
+    """重複判斷以 reviewer_id 為準：同名不同賬號不得被判重複而卡死個案。"""
+    from kkg.models import ReviewScore
+    from kkg.review import aggregate
+
+    program = Program.load(Path(__file__).resolve().parents[1] / "configs" / "program_demo.yaml")
+    criteria = {rule.name: rule.max_score for rule in program.criteria}
+    result = aggregate([ReviewScore("評審甲", criteria, reviewer_id="acct-a"),
+                        ReviewScore("評審甲", criteria, reviewer_id="acct-b")], program)
+    assert result["validation_errors"] == []
+    assert result["n_reviewers"] == 2
+    assert len(result["per_reviewer_weighted"]) == 2      # 同名時以 id 區分鍵
+    # 同一賬號重複提交仍然被拒（行為不變）。
+    duplicate = aggregate([ReviewScore("評審甲", criteria, reviewer_id="acct-a"),
+                           ReviewScore("評審乙", criteria, reviewer_id="acct-a")], program)
+    assert duplicate["validation_errors"]
+
+
 # ---------- 附加：待辦前綴只加一次（前端顯示「[APP-…] [APP-…]」的來源） ----------
 
 

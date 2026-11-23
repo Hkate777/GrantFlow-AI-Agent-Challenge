@@ -52,9 +52,15 @@ def _validate_scores(scores: list[ReviewScore], prog: Program) -> tuple[list[Rev
     errors: list[str] = []
     for score in scores:
         reviewer = score.reviewer.strip() if isinstance(score.reviewer, str) else ""
-        key = reviewer.casefold()
-        if not reviewer or key in reviewers:
-            errors.append(f"評審員名稱缺失或重複：{reviewer or '未提供'}。")
+        if not reviewer:
+            errors.append("評審員名稱缺失。")
+            continue
+        # 重複判斷以結構化身份為準（reviewer_id）；舊資料才退回姓名正規化。
+        # 否則兩個同名但不同賬號的評審會被誤判為重複，令個案永遠停在評分待更正。
+        key = (identity_key(score.reviewer_id) if isinstance(score.reviewer_id, str)
+               and score.reviewer_id.strip() else identity_key(reviewer))
+        if key in reviewers:
+            errors.append(f"評審員身份重複：{reviewer}。")
             continue
         reviewers.add(key)
         if not isinstance(score.criteria, dict) or any(not isinstance(name, str) for name in score.criteria):
@@ -124,7 +130,7 @@ def aggregate(scores: list[ReviewScore], prog: Program) -> dict:
 
     return {
         "n_reviewers": len(scores),
-        "per_reviewer_weighted": dict(zip([s.reviewer for s in scores], weighted)),
+        "per_reviewer_weighted": _per_reviewer(scores, weighted),
         "weighted_total": round(mean(weighted), 2),
         "spread": round(spread, 2),
         "per_criterion": per_crit,
@@ -132,6 +138,15 @@ def aggregate(scores: list[ReviewScore], prog: Program) -> dict:
         "comments": comments,
         "validation_errors": validation_errors,
     }
+
+
+def _per_reviewer(scores: list[ReviewScore], weighted: list[float]) -> dict[str, float]:
+    """每位評審的加權總分；姓名相同時以 reviewer_id 區分，避免字典鍵互相覆蓋。"""
+    labels = [score.reviewer for score in scores]
+    duplicated = {label for label in labels if labels.count(label) > 1}
+    return {(f"{score.reviewer}（{score.reviewer_id}）"
+             if score.reviewer in duplicated and score.reviewer_id else score.reviewer): value
+            for score, value in zip(scores, weighted)}
 
 
 def assess(scores: list[ReviewScore], program: Program, findings: list[Finding],

@@ -234,15 +234,42 @@ ROLE_SIGN = ("approver",)
 ROLE_PROJECT = ("finance",)
 
 
+def _mask_foreign_cases(rows: list[dict], app_id: str) -> list[dict]:
+    """把跨個案批次發現中的其他申請編號遮蔽為「另一宗申請」。
+
+    P0-03：批次查重會把同組其他個案編號寫進 finding（message 與
+    application_ids）。評審只獲授權本案，不應從發現文字得知其他申請的
+    存在與編號；經辦/主管/財務/admin 仍見完整清單。
+    """
+    masked = []
+    for row in rows:
+        others = [item for item in (row.get("application_ids") or []) if item and item != app_id]
+        if not others:
+            masked.append(row)
+            continue
+        cleaned = dict(row)
+        cleaned["application_ids"] = [app_id] + ["（另一宗申請）"] * len(others)
+        for other in others:
+            cleaned["message"] = str(cleaned.get("message", "")).replace(other, "另一宗申請")
+        masked.append(cleaned)
+    return masked
+
+
 def _blind(detail: dict, identity: Identity) -> dict:
     """P1-04 盲評投影：評審角色在簽發前只見自己的評分與狀態
-    （他人評分、加權總分、分歧標記均不可見；簽發後個案全量可見）。"""
-    if identity.role != "reviewer" or detail.get("decision"):
+    （他人評分、加權總分、分歧標記均不可見；簽發後個案全量可見）。
+
+    P0-03：不論是否已簽發，評審見到的跨個案批次發現一律遮蔽其他申請編號。
+    """
+    if identity.role != "reviewer":
         return detail
+    masked = _mask_foreign_cases(detail.get("findings") or [], detail.get("app_id") or "")
+    if detail.get("decision"):
+        return {**detail, "findings": masked}
     mine = [row for row in detail["scores"] if row.get("reviewer_id") == identity.account_id]
     assessment = {key: detail["assessment"][key] for key in ("status", "holds", "todos")
                   if key in detail["assessment"]}
-    return {**detail, "scores": mine, "assessment": assessment}
+    return {**detail, "findings": masked, "scores": mine, "assessment": assessment}
 
 
 def _require_case_access(detail: dict, identity: Identity) -> None:
@@ -463,7 +490,10 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
             payload["reviewer_id"] = (identity.account_id if remote else
                                       (row.reviewer_id or identity_key(row.reviewer)))
             rows.append(ReviewScore(**payload))
-        return workspace.score(case_id, data.revision, rows, identity.display_name)
+        detail = workspace.score(case_id, data.revision, rows, identity.display_name)
+        # 本機演示模式保留批量通道（既有測試與示範依賴），但回應仍走盲評投影，
+        # 避免評審藉回應看到他人評分與加權總分（寫入通道的讀取外洩）。
+        return _blind(detail, identity)
 
     @api.post("/api/cases/{case_id}/scores")
     def score_own(case_id: str, data: OwnScoreInput,
