@@ -22,7 +22,7 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 
 | 項目 | 現況 |
 |---|---|
-| 測試 | **227 passed + 9 skipped**（本機缺 opencc 部分；`python -m pytest tests -q`；唯一失敗為 vault 檔案權限位的 Windows 環境差異，與改動無關。含 P1-04 `tests/test_assignments.py`、本輪新增 `test_case_scope.py`／`test_page_consistency.py`／`test_storage_projection.py`／`test_migration.py`，以及默認 skip 的真實瀏覽器 `test_browser_e2e.py`） |
+| 測試 | **228 passed + 9 skipped**（本機缺 opencc 部分；`python -m pytest tests -q`；唯一失敗為 vault 檔案權限位的 Windows 環境差異，與改動無關。含 P1-04 `tests/test_assignments.py`、本輪新增 `test_case_scope.py`／`test_page_consistency.py`／`test_storage_projection.py`／`test_migration.py`，以及默認 skip 的真實瀏覽器 `test_browser_e2e.py`） |
 | 語言檢查 | 通過（OpenCC `s2hk` 警告模式；`data/demo` 舊簡體輸入已豁免；本輪新增檔案只觸發「查閱→查閲」同類誤判） |
 | Web 冒煙 | `/`、`app.js`、`styles.css`、`/api/program`、`/api/regions`、`/api/cases` 全 200 |
 | 兩線整合 | **已完成**：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
@@ -140,7 +140,7 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 **提交規範**：commit 用繁體中文補英文前綴（`feat:`/`fix:`/`docs:`）；**禁止提交** `.env`、任何本地 DB（`output/` 已被忽略）、任何真實機構資料；改 `Program`/`check.py`/`review.py` 必須附全套測試與語言檢查結果。**推送前必先 `git fetch origin` 確認遠端 SHA**（見 §2 第 5 點教訓）；git 的 GnuTLS 後推送不穩時改用 GitHub Git Data API。`main` 已打 `v1.0.0`/`v1.1.0` tag——正式版本變更走 PR + 新 tag，不急於升版。
 
 **PR 檢查清單**：
-- [ ] `python -m pytest tests -q` 227 passed + 9 skipped（1 個 Windows 權限位失敗為已知環境差異）
+- [ ] `python -m pytest tests -q` 228 passed + 9 skipped（1 個 Windows 權限位失敗為已知環境差異）
 - [ ] `node --check web/app.js` 通過；涉及界面者另跑 `GRANTFLOW_E2E=1 python -m pytest tests/test_browser_e2e.py -q`
 - [ ] `scripts/check_language.py` 通過/無新增警告
 - [ ] CLI 煙測 + Web 冒煙各跑一次
@@ -220,7 +220,7 @@ configs/campus_pilot.yaml     校園試點計劃（第二套規則）
 configs/regions/*.yaml        15 地區配置
 web/                  前端（app.js/index.html/styles.css）
 scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填）
-tests/                227 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration；test_browser_e2e 默認 skip）
+tests/                228 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration；test_browser_e2e 默認 skip）
 docs/                 architecture.md / deployment.md / proposal-outline.md / RELEASE_NOTES_v1.0~v1.1
 Dockerfile / docker-compose.yml  非 root 容器、/data 持久卷、健康檢查
 deploy/               fly.toml / render.yaml 雲端部署範例
@@ -230,7 +230,7 @@ deploy/               fly.toml / render.yaml 雲端部署範例
 
 ## 10. 接手第一天建議
 
-1. `git switch main && git pull` → `python -m pytest tests -q`（應 227 passed + 9 skipped；vault 權限位 1 項為 Windows 已知差異）；異地啟動見 `docs/deployment.md`。
+1. `git switch main && git pull` → `python -m pytest tests -q`（應 228 passed + 9 skipped；vault 權限位 1 項為 Windows 已知差異）；異地啟動見 `docs/deployment.md`。
 2. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
 3. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。
 4. 讀 [全面審評與改進清單](<C:/Users/25345/Documents/New project/GrantFlow_全面审评与改进清单.md>) 的 P0 表，認領剩餘的人工項（OIDC/SSO、環境分離、備份演練）或 P0-08 遷移腳本。

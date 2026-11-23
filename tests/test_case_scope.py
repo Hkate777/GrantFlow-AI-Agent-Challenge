@@ -190,6 +190,39 @@ def test_remote_reviewer_cannot_bulk_overwrite_scores(tmp_path, monkeypatch):
     assert stored[0]["reviewer"] == "評審一"
 
 
+def test_traceability_does_not_leak_other_reviewers_scores(tmp_path):
+    """盲評：評審的「可追溯」確定性評分只採本人評分行，不外洩他人逐維度分數。"""
+    client = _client(tmp_path / "cases.sqlite3")
+    case = _submit(client, "SCOPE-8", "trace@example.test")
+    maxima = {item["name"]: item["max_score"] for item in
+              next(program["criteria"] for program in client.get("/api/programs").json()
+                   if program["program_id"] == case["program_id"])}
+    submitted_scores = {
+        "reviewer_demo": {name: max_score - 3 for name, max_score in maxima.items()},
+        "reviewer2_demo": {name: max_score - 7 for name, max_score in maxima.items()},
+    }
+    for reviewer_id, criteria in submitted_scores.items():
+        _assign(client, case, reviewer_id)
+        headers = _headers(reviewer_id)
+        detail = client.get(f"/api/cases/{case['id']}", headers=headers).json()
+        declared = client.post(f"/api/cases/{case['id']}/conflict", json={
+            "revision": detail["revision"], "has_conflict": False}, headers=headers)
+        assert declared.status_code == 200, declared.text
+        scored = client.post(f"/api/cases/{case['id']}/scores", json={
+            "revision": declared.json()["revision"], "criteria": criteria}, headers=headers)
+        assert scored.status_code == 200, scored.text
+
+    trace = client.get(f"/api/cases/{case['id']}/traceability", headers=_headers("reviewer2_demo")).json()
+    assert trace["score_source"] == "本人評分（簽發前盲評）"
+    visible = {step["name"]: step["score"] for step in trace["deterministic_score"]["steps"]}
+    assert visible == submitted_scores["reviewer2_demo"]
+    # 經辦視圖不變：仍以現有暫存評分的首位作確定性評分樣本。
+    operator = client.get(f"/api/cases/{case['id']}/traceability").json()
+    assert operator["score_source"] == "目前暫存評分（示範）"
+    assert {step["name"]: step["score"]
+            for step in operator["deterministic_score"]["steps"]} == submitted_scores["reviewer_demo"]
+
+
 def test_legacy_case_without_assignments_is_not_visible_to_reviewer(tmp_path):
     """升級前的舊個案沒有 assignments 鍵：等同未指派，評審不可讀取。"""
     from kkg.storage import CaseStore

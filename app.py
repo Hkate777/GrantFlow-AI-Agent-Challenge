@@ -558,7 +558,9 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         可達性端點——Web 操作員無需跑命令列即可查閱五項可追溯模組的結果。
         """
         _require_case_access(workspace.get(case_id)[0], identity)  # P0-03：個案級授權
-        return workspace.traceability(case_id)
+        # P1-04：評審角色在簽發前只以本人評分行作確定性評分樣本，避免繞過盲評。
+        return workspace.traceability(
+            case_id, reviewer_id=identity.account_id if identity.role == "reviewer" else None)
 
     @api.get("/api/cases/{case_id}/report", response_class=PlainTextResponse)
     def report(case_id: str, identity: Identity = Depends(_require_identity)):

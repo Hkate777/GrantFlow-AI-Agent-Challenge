@@ -13,7 +13,8 @@ from .check import check_completeness
 from .extract import cross_verify, extract_fields
 from .llm import MockLLM
 from .money import parse_hkd
-from .models import Application, Document, DocType, EvidenceSpan, Finding, FindingType, Milestone, ReviewScore, Severity
+from .models import (Application, Document, DocType, EvidenceSpan, Finding, FindingType, Milestone,
+                     ReviewScore, Severity, identity_key)
 from .output_gate import gate_text
 from .pipeline import Pipeline
 from .program import Program
@@ -228,7 +229,7 @@ class Workspace:
             batch = self._batch_findings(connection, {case["application"]["program"]})
         return self._view(case, batch), _application(case)
 
-    def traceability(self, case_id: str) -> dict:
+    def traceability(self, case_id: str, *, reviewer_id: str | None = None) -> dict:
         """為單一個案即時生成可追溯物料：依據卡、合規分級、確定性評分與評測。
 
         與 CLI 的 ``[7/7]`` 共用 ``Pipeline.traceability()``，差別只在於資料
@@ -238,9 +239,12 @@ class Workspace:
 
         已簽發個案沿用簽發時的評分；未簽發個案用目前暫存的評分作示範，
         兩者皆標明來源。發現不足時仍回傳空卡片與聲明，絶不虛構判定。
+
+        盲評（P1-04）：傳入 ``reviewer_id`` 且個案尚未簽發時，只用該評審
+        本人的評分行作確定性評分樣本——否則「可追溯」分頁會把首位評審的
+        逐維度原始分當成樣本外洩，繞過評審之間的盲評。
         """
         from .models import ReviewScore
-        from .pipeline import Pipeline
 
         detail, app = self.get(case_id)
         program_id = app.program
@@ -252,11 +256,22 @@ class Workspace:
                        "severity": Severity(row["severity"])})
             for row in detail["findings"]
         ]
-        scores = [ReviewScore(**row) for row in detail["scores"]]
+        blinded = bool(reviewer_id) and not detail["decision"]
+        rows = detail["scores"]
+        if blinded:
+            rows = [row for row in rows
+                    if identity_key(row.get("reviewer_id") or row.get("reviewer", ""))
+                    == identity_key(reviewer_id)]
+        scores = [ReviewScore(**row) for row in rows]
         # traceability 是零 LLM 流程；MockLLM 只作為 Pipeline 佔位，不發出請求。
         result = Pipeline(program, MockLLM()).traceability(app, findings, scores)
         result["signed"] = bool(detail["decision"])
-        result["score_source"] = "簽發時評分" if detail["decision"] else "目前暫存評分（示範）"
+        if detail["decision"]:
+            result["score_source"] = "簽發時評分"
+        elif blinded:
+            result["score_source"] = "本人評分（簽發前盲評）"
+        else:
+            result["score_source"] = "目前暫存評分（示範）"
         # 對外物料一律經輸出閘門：整份 JSON 去識別化後才回傳前端。
         from .output_gate import gate_text
         safe, hits = gate_text(json.dumps(result, ensure_ascii=False))
