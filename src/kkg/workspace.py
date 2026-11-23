@@ -278,9 +278,10 @@ class Workspace:
             program = Program(program_id, program_id)
         blinded = bool(reviewer_id) and not detail["decision"]
         finding_rows = detail["findings"]
-        if blinded:
+        if reviewer_id:
             # P0-03：依據卡的 claim/narrative 由 finding.message 生成，會在
-            # 「可追溯」分頁帶出同組其他申請編號；先遮蔽再建卡片與評測。
+            # 「可追溯」分頁帶出同組其他申請編號。遮罩與簽發狀態無關——
+            # 與 app._blind 對評審一律遮罩保持一致（簽發只解除分數盲評）。
             finding_rows = mask_foreign_app_ids(finding_rows, app.app_id)
         findings = [
             Finding(**{**row, "finding_type": FindingType(row["finding_type"]),

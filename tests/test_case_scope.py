@@ -278,6 +278,37 @@ def test_reviewer_cannot_see_other_case_ids_in_duplicate_findings(tmp_path):
     assert second["app_id"] in operator
 
 
+def test_traceability_masks_foreign_case_ids_after_signoff(tmp_path):
+    """簽發只解除分數盲評：評審的可追溯依據卡仍不得帶出其他個案編號。"""
+    client = _client(tmp_path / "cases.sqlite3")
+    first = _submit(client, "SCOPE-11A", "shared-signed@example.test")
+    second = _submit(client, "SCOPE-11B", "shared-signed@example.test")
+    for reviewer_id in ("reviewer_demo", "reviewer2_demo"):
+        _assign(client, first, reviewer_id)
+    criteria = {item["name"]: item["max_score"] for item in
+                next(program["criteria"] for program in client.get("/api/programs").json()
+                     if program["program_id"] == first["program_id"])}
+    detail = client.get(f"/api/cases/{first['id']}").json()
+    scored = client.put(f"/api/cases/{first['id']}/scores", json={
+        "revision": detail["revision"],
+        "scores": [{"reviewer": f"Reviewer {letter}", "criteria": criteria, "comment": "ok."}
+                   for letter in ("A", "B")]}, headers=ROLE_AUTH["reviewer"])
+    assert scored.status_code == 200, scored.text
+    resolved = client.post(f"/api/cases/{first['id']}/resolution", json={
+        "revision": scored.json()["revision"], "actor": "經辦", "reason": "已覆核重複申請關聯"})
+    assert resolved.status_code == 200, resolved.text
+    signed = client.post(f"/api/cases/{first['id']}/decision", json={
+        "revision": resolved.json()["revision"], "outcome": "approved",
+        "actor": "主管", "reason": "覆核後通過"}, headers=ROLE_AUTH["approver"])
+    assert signed.status_code == 200, signed.text
+
+    trace = client.get(f"/api/cases/{first['id']}/traceability", headers=_headers("reviewer_demo")).json()
+    trace_text = json.dumps(trace, ensure_ascii=False)
+    assert second["app_id"] not in trace_text        # 簽發後仍不見他案編號
+    assert "另一宗申請" in trace_text
+    assert len(client.get(f"/api/cases/{first['id']}", headers=_headers("reviewer_demo")).json()["scores"]) == 2
+
+
 def test_legacy_case_without_assignments_is_not_visible_to_reviewer(tmp_path):
     """升級前的舊個案沒有 assignments 鍵：等同未指派，評審不可讀取。"""
     from kkg.storage import CaseStore
