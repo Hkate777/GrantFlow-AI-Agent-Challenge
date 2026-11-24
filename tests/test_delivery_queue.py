@@ -76,6 +76,21 @@ def test_mark_retry_then_sent_records_attempts(tmp_path):
         assert [item["id"] for item in remaining] == [row["id"]]
 
 
+def test_schema_and_insert_roll_back_with_caller(tmp_path):
+    """建表與寫入必須加入呼叫端的交易：區塊內失敗時不得留下任何通知。"""
+    store = _store(tmp_path)
+    with pytest.raises(RuntimeError):
+        with store.transaction(write=True) as connection:
+            delivery.ensure_schema(connection)
+            delivery.insert_notification(
+                connection, case_id="case-1", decision_at="d", rule_version="abc",
+                recipients="[]", subject="s", body="b", body_hash="h",
+                idempotency_key="rollback")
+            raise RuntimeError("交易內失敗，驗證未提交")
+    with store.transaction() as connection:
+        assert delivery.count_notifications(connection) == 0
+
+
 def test_stale_sending_is_reported(tmp_path):
     store = _store(tmp_path)
     row = _insert(store)

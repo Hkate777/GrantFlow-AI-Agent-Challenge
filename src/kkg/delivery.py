@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA = """
+SCHEMA = ("""
 CREATE TABLE IF NOT EXISTS notifications (
   id TEXT PRIMARY KEY,
   case_id TEXT NOT NULL,
@@ -28,10 +28,10 @@ CREATE TABLE IF NOT EXISTS notifications (
   updated_at TEXT NOT NULL,
   sent_at TEXT,
   cancelled_reason TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_notifications_case ON notifications(case_id);
-CREATE INDEX IF NOT EXISTS idx_notifications_state ON notifications(state);
-CREATE INDEX IF NOT EXISTS idx_notifications_due ON notifications(state, next_attempt_at);
+)""", """
+CREATE INDEX IF NOT EXISTS idx_notifications_case ON notifications(case_id)""", """
+CREATE INDEX IF NOT EXISTS idx_notifications_state ON notifications(state)""", """
+CREATE INDEX IF NOT EXISTS idx_notifications_due ON notifications(state, next_attempt_at)""", """
 CREATE TABLE IF NOT EXISTS notification_attempts (
   id TEXT PRIMARY KEY,
   notification_id TEXT NOT NULL,
@@ -42,9 +42,9 @@ CREATE TABLE IF NOT EXISTS notification_attempts (
   outcome TEXT NOT NULL,
   detail TEXT,
   remote_ref TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_attempts_notification ON notification_attempts(notification_id);
-"""
+)""", """
+CREATE INDEX IF NOT EXISTS idx_attempts_notification ON notification_attempts(notification_id)""",
+)
 
 COLUMNS = ("id", "case_id", "decision_at", "rule_version", "state", "recipients_json",
            "subject", "body", "body_hash", "idempotency_key", "attempts",
@@ -58,8 +58,13 @@ def _now() -> str:
 
 
 def ensure_schema(connection: sqlite3.Connection) -> None:
-    """建立通知佇列資料表；每次呼叫皆為冪等，可安全用於既有資料庫。"""
-    connection.executescript(SCHEMA)
+    """建立通知佇列資料表；每次呼叫皆為冪等，可安全用於既有資料庫。
+
+    逐句 execute（不用 executescript）：executescript 會先隱含提交呼叫端已開啟的
+    交易，使後續寫入失去交易保護；逐句執行讓建表加入呼叫端的交易，回滾時一併復原。
+    """
+    for statement in SCHEMA:
+        connection.execute(statement)
 
 
 def _row(row) -> dict:
