@@ -49,11 +49,13 @@
 | `GRANTFLOW_NOTICE_BACKOFF_CAP` | 重試退避上限（秒） | `3600` |
 | `GRANTFLOW_NOTICE_SEND_TIMEOUT` | 判定 `sending` 逾時的秒數；逾時由下一輪回收並算一次嘗試 | `120` |
 
-數值變數會被夾在合理範圍內，例如連線埠限制在 1 至 65535、worker 間隔下限 0.1 秒、嘗試次數下限 1、逾時下限 1 秒、退避不為負。非數字或非有限值（`inf`／`nan`）不是合法設定：worker 的間隔／次數／退避／逾時會回退到預設值（且只在 `GRANTFLOW_WORKER` 啟用時才解析，停用 worker 不會因這些變數打錯而啟動失敗）；SMTP 的 `GRANTFLOW_SMTP_PORT`／`GRANTFLOW_SMTP_TIMEOUT` 在遠端模式仍會令啟動失敗，本機模式則回落 `file` 並在日誌說明。
+數值變數會被夾在合理範圍內，例如連線埠限制在 1 至 65535、worker 間隔下限 0.1 秒、嘗試次數下限 1、逾時下限 1 秒、退避不為負。非數字或非有限值（`inf`／`nan`）不是合法設定：worker 的間隔／次數／退避／逾時會回退到預設值（且只在 `GRANTFLOW_WORKER` 啟用時才解析，停用 worker 不會因這些變數打錯而啟動失敗）；SMTP 的 `GRANTFLOW_SMTP_PORT`／`GRANTFLOW_SMTP_TIMEOUT` 在遠端模式仍會令啟動失敗（超範圍值先夾緊、不中止），本機模式則回落 `file` 並在日誌說明。
 
 ## 二之一、通知寄送
 
 通知派發預設是**乾跑**：`GRANTFLOW_NOTICE_TRANSPORT=file`，已簽發個案的結果通知只寫成 `.eml` 到 `GRANTFLOW_OUTBOX_DIR`（預設與資料庫同目錄的 `outbox/`），完全不對外寄信，也不需任何 SMTP 設定。這適合演示、決賽現場與本機驗收；要查看實際寄出的內容，直接以文字編輯器開啟該目錄的 `.eml`。
+
+通知正文（簽發正文＋計劃頁腳＋免責聲明）在**預覽與派發時都會過同一個輸出閘門**：預覽顯示的就是實際寄出的文字，敏感值（例如頁腳電郵）會以 `[EMAIL_…]` 等佔位符取代；台賬外數字（例如頁腳自行寫入的金額）只標記、不修改原文，命中會記在個案審計的 `notice_queued` 詳情供人工覆核。
 
 要真正寄信，**四個條件必須同時成立**：`GRANTFLOW_NOTICE_TRANSPORT=smtp`、`GRANTFLOW_OUTBOUND=1`、`GRANTFLOW_SMTP_HOST` 已設、`GRANTFLOW_NOTICE_FROM` 已設（寄件人）。`GRANTFLOW_SMTP_USER`/`GRANTFLOW_SMTP_PASSWORD` 可留空（匿名寄送），但多數機構 SMTP 需要認證；`GRANTFLOW_SMTP_STARTTLS` 預設要求 TLS，只有明確設為 `0`/`false`/`no`/`off` 才會關閉（此舉會令帳密走明文，僅限內網測試）。`GRANTFLOW_SMTP_PORT`/`_TIMEOUT` 必須是數字。
 

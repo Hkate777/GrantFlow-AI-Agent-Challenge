@@ -19,6 +19,7 @@ from .models import (Application, Document, DocType, EvidenceSpan, Finding, Find
 from .notice import NoticeConfig, build_draft, load_notice_config
 from .output_gate import gate_text
 from .pipeline import Pipeline
+from .privacy import Redactor
 from .program import Program
 from .review import aggregate, assess, followup_todos, result_notice
 from .storage import CaseStore, WorkspaceConflict
@@ -405,25 +406,46 @@ class Workspace:
         detail, _ = self.get(case_id)
         return detail, self._notice_config(detail["program_id"])
 
+    def _gate_body(self, case: dict, detail: dict, body: str) -> tuple[str, dict[str, int]]:
+        """通知正文的輸出閘門（預覽與派發共用，規格 §6）。
+
+        `body` 是通知正文＋計劃頁腳＋免責聲明的完整草稿；數字台賬取自可信原始數據
+        （申請表、簽發時的評估、計劃預算上限）。以個案為單位的固定 salt 去識別化：
+        同一案的預覽與實際寄出必須得到同一組佔位符，操作員確認的文字才會與收件人
+        收到的一致（跨個案仍不可由佔位符互相關聯）。
+        """
+        from .guard import build_ledger
+        program = self.programs.get(detail["program_id"]) or self._snapshot_program(case)
+        ledger = build_ledger(_application(case), detail.get("assessment") or {},
+                              program.budget_cap if program else None)
+        return gate_text(body, Redactor(salt=f"notice:{case['id']}"), ledger=ledger)
+
     def notice_preview(self, case_id: str) -> dict:
         """預覽通知草稿：未簽發或收件人無效時不拋錯，原因一律放進 blockers 供畫面顯示。
 
         真正派發時才以 WorkspaceConflict 攔下（見 notice_dispatch），預覽與派發的
-        這個差別是刻意的：預覽要能解釋「為什麼現在不能寄」。
+        這個差別是刻意的：預覽要能解釋「為什麼現在不能寄」。預覽與派發共用同一個
+        輸出閘門（`_gate_body`），操作員確認的就是收件人實際收到的文字；閘門命中
+        另列 `gate_hits` 供畫面提示。
         """
         detail, config = self._case_detail(case_id)
         draft = build_draft(detail, config)
+        with self.store.transaction() as connection:
+            case = self.store.get(connection, case_id)
+        body, gate_hits = self._gate_body(case, detail, draft.body)
         return {"case_id": case_id, "app_id": detail["app_id"],
                 "program_id": detail["program_id"],
                 "draft": {"recipients": [asdict(row) for row in draft.recipients],
-                          "subject": draft.subject, "body": draft.body},
+                          "subject": draft.subject, "body": body},
+                "gate_hits": gate_hits,
                 "blockers": list(draft.blockers)}
 
     def notice_dispatch(self, case_id: str, actor: str) -> dict:
         """派發通知：以冪等鍵寫入佇列，重複呼叫回傳既有記錄（created=False）。
 
         與預覽的差別是這裡不接受任何阻斷原因——未簽發或收件人無效一律衝突，
-        避免把半成品的通知送進佇列。冪等鍵相同時不覆寫既有通知，也不重複稽核。
+        避免把半成品的通知送進佇列。冪等鍵相同時不覆寫既有通知，也不重複稽核，
+        純重複確認不寫入個案（不遞增版本、不新增審計，也不白佔寫鎖）。
         唯一例外是已取消的通知（規格 §5）：它從未寄出，重派即把同一列重新排入
         佇列（created=True 並記新的 notice_queued），否則該個案會一直留在待派發
         清單卻永遠只回報 duplicate；已寄出、死信、退信等仍回 created=False，
@@ -439,16 +461,11 @@ class Workspace:
             raise WorkspaceConflict("；".join(draft.blockers))
         with self.store.transaction(write=True) as connection:
             case = self.store.get(connection, case_id)
-            # 數字台賬用可信原始數據：申請表、簽發時的評估與計劃預算上限。
-            # detail["assessment"] 就是簽發時保存的 assessment（_view 投影取自
-            # decision），與 build_draft 取用的通知正文同一份。
-            from .guard import build_ledger
-            program = self.programs.get(detail["program_id"]) or self._snapshot_program(case)
-            body, gate_hits = gate_text(
-                draft.body, ledger=build_ledger(
-                    _application(case), detail.get("assessment") or {},
-                    program.budget_cap if program else None))
+            body, gate_hits = self._gate_body(case, detail, draft.body)
             body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            # 冪等鍵由 build_draft 以「確認前的草稿正文」產生：鍵必須對同一份草稿
+            # 穩定，而閘門後的正文含去識別化佔位符，不能拿來造鍵。資料表存的
+            # body_hash 則是實際寄出的閘門後正文雜湊——兩者分工不同，不是同一個值。
             notification, created = delivery.insert_notification(
                 connection, case_id=case_id, decision_at=draft.decision_at,
                 rule_version=draft.rule_version,
@@ -459,13 +476,14 @@ class Workspace:
             if created:
                 _event(case, "notice_queued", actor,
                        f"通知已排入派發佇列（{notification['id']}）。{_gate_note(gate_hits)}")
+                self.store.update(connection, case)
             elif notification["state"] == "cancelled" and delivery.requeue_notification(
                     connection, notification["id"], _now()):
                 notification = delivery.get_notification(connection, notification["id"])
                 created = True
                 _event(case, "notice_queued", actor,
                        f"已取消的通知重新排入佇列（{notification['id']}）。")
-            self.store.update(connection, case)
+                self.store.update(connection, case)
         return {"created": created, "notification": notification}
 
     def notices(self, *, states=None, case_id=None, limit=None, offset=0) -> dict:

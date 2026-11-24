@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 import app
 from conftest import make_admin
 from kkg import delivery
+from kkg.notice import build_draft
 from kkg.workspace import WorkspaceConflict
 
 BASE = Path(__file__).resolve().parents[1]
@@ -552,10 +553,10 @@ def test_cancelled_notice_is_requeued_on_redispatch(tmp_path):
 
 
 def test_dispatch_gates_confirm_time_body_and_audits_hits(tmp_path):
-    """確認派發時正文整體再過輸出閘門（規格 §6）：存檔的是閘門後文字，命中寫稽核。
+    """預覽與派發共用同一個輸出閘門（規格 §6）：預覽即實際寄出的文字，命中另列。
 
-    簽發時只檢查 decision.notice；頁腳是派發時才拼接的外部文字。台賬外金額
-    只標記不竄改，頁腳電郵則由去識別化取代——兩者都必須反映在實際落庫的正文。
+    簽發時只檢查 decision.notice；頁腳是派發時才拼接的外部文字。台賬外金額只
+    標記不竄改，頁腳電郵則由去識別化取代——兩者都必須反映在預覽與落庫的正文。
     """
     configs = _configs_with_notice(tmp_path)
     (configs / "notices" / "HK-ACC-2027.yaml").write_text(
@@ -566,21 +567,45 @@ def test_dispatch_gates_confirm_time_body_and_audits_hits(tmp_path):
     workspace = client.app.state.workspace
 
     preview = workspace.notice_preview(signed["id"])
-    assert "999,999" in preview["draft"]["body"]          # 預覽不落庫、不經閘門
-    assert "secretariat@example.test" in preview["draft"]["body"]
+    preview_body = preview["draft"]["body"]
+    assert "999,999" in preview_body                 # 台賬外數字只標記，不竄改原文
+    assert "secretariat@example.test" not in preview_body
+    assert "[EMAIL_" in preview_body                 # 預覽即去識別化後的寄出文字
+    assert preview["gate_hits"]["email"] == 1
+    assert preview["gate_hits"]["數字幻覺"] >= 1
 
     notification = workspace.notice_dispatch(signed["id"], "經辦")["notification"]
     body = notification["body"]
-    assert "999,999" in body                       # 台賬外數字只標記，不竄改原文
-    assert "secretariat@example.test" not in body  # 敏感值以佔位符取代
-    assert "[EMAIL_" in body
+    assert body == preview_body                      # 預覽與實際寄出逐字相同
     assert notification["body_hash"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    # 冪等鍵綁定的是「確認前的草稿正文」，不是閘門後正文：兩者分工不同。
+    detail, config = workspace._case_detail(signed["id"])
+    draft = build_draft(detail, config)
+    assert notification["idempotency_key"] == draft.idempotency_key
+    assert draft.body != body
 
     queued = [row for row in
               client.get(f"/api/cases/{signed['id']}").json()["audit"]
               if row["action"] == "notice_queued"]
     assert len(queued) == 1
     assert "輸出閘門命中" in queued[0]["detail"] and "數字幻覺" in queued[0]["detail"]
+
+
+def test_duplicate_dispatch_does_not_touch_case_row(tmp_path):
+    """純重複確認不得寫個案：無新審計、不遞增版本（否則每次確認都白佔寫鎖）。"""
+    client = _client(tmp_path / "cases.sqlite3")
+    signed = _sign_case(client)
+    workspace = client.app.state.workspace
+    first = workspace.notice_dispatch(signed["id"], "經辦")
+    before = client.get(f"/api/cases/{signed['id']}").json()
+
+    duplicate = workspace.notice_dispatch(signed["id"], "經辦")
+    assert duplicate["created"] is False
+    assert duplicate["notification"]["id"] == first["notification"]["id"]
+
+    after = client.get(f"/api/cases/{signed['id']}").json()
+    assert len(after["audit"]) == len(before["audit"])
+    assert (after["revision"], after["audit"]) == (signed["revision"], before["audit"])
 
 
 def test_disabled_worker_ignores_unparsable_numeric_env(tmp_path):

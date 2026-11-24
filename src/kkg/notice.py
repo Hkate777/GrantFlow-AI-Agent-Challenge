@@ -96,7 +96,12 @@ class NoticeDraft:
 
 
 def build_draft(detail: dict, config: NoticeConfig, *, from_address: str = "") -> NoticeDraft:
-    """由個案詳情組出通知草稿；任何缺失都以 blockers 回報，不靜默略過。"""
+    """由個案詳情組出通知草稿；任何缺失都以 blockers 回報，不靜默略過。
+
+    冪等鍵以本函式組出的**草稿正文**（尚未過確認時的輸出閘門）計算：鍵必須對同一
+    份草稿穩定，而閘門後正文含去識別化佔位符；派發時另存的 `body_hash` 是本函式
+    正文過閘門後的雜湊，兩者分工不同、不是同一個值。
+    """
     decision = detail.get("decision") or {}
     notice_text = (detail.get("assessment") or {}).get("notice") or ""
     blockers: list[str] = []
