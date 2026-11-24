@@ -929,9 +929,16 @@ const noticeLabels = {
   retry_wait: ["重試中", "warning"], dead: ["死信", "error"],
   bounced: ["已退信", "error"], cancelled: ["已取消", ""],
 };
+// 單次批次請求上限：與 app.py 的 BatchNoticeInput（case_ids 最多 50 筆）一致。
+const BATCH_LIMIT = 50;
+const BATCH_LIMIT_MESSAGE = `一次最多可派發 ${BATCH_LIMIT} 宗個案，請減少選取。`;
 
-function noticeStatusBadge(state) {
-  const [label, tone] = noticeLabels[state] || [state, ""];
+function noticeStateLabel(code) {
+  return noticeLabels[code]?.[0] || valueText(code === undefined || code === null ? "" : code);
+}
+
+function noticeStatusBadge(code) {
+  const [label, tone] = noticeLabels[code] || [code, ""];
   return badge(label, tone);
 }
 
@@ -1007,8 +1014,10 @@ async function previewNotice(record, holder) {
 async function confirmNotice(record, holder) {
   try {
     const data = await jsonRequest(`${casePath(record.id)}/notifications`, "POST", {});
+    // 重複確認時回傳既有通知：講出它現在的狀態，不要一律說「在佇列中」。
     notices.replaceChildren(messageBox(
-      data.created ? "通知已排入派發佇列。" : "同一份通知已在佇列中，未重複建立。", "success"));
+      data.created ? "通知已排入派發佇列。"
+        : `已有通知（${noticeStateLabel(data.notification?.state)}），未重複建立。`, "success"));
     await noticeView(record, holder);
   } catch (error) {
     notices.replaceChildren(messageBox(error.message, "error"));
@@ -1016,6 +1025,8 @@ async function confirmNotice(record, holder) {
 }
 
 async function noticeAction(record, id, action, holder) {
+  // 重送會真的再寄一次：先讓操作者確認，避免誤點造成重複寄信。
+  if (!window.confirm("確定重送此通知？")) return;
   try {
     await jsonRequest(`/api/notifications/${encodeURIComponent(id)}/${action}`, "POST", {});
     notices.replaceChildren(messageBox("通知已更新。", "success"));
@@ -1054,9 +1065,10 @@ async function noticeReason(record, id, action, holder) {
 
 async function renderNotices() {
   const route = state.route;
+  const loadingLabel = el("p", "loading-label", "正在載入待派發個案…");
+  loadingLabel.setAttribute("role", "status");
   show(viewTitle("通知派發", "已簽發個案在此核對收件人與內容後派發。",
-    button("重新載入", () => renderNotices(), "secondary")),
-    el("p", "loading-label", "正在載入待派發個案…"));
+    button("重新載入", () => renderNotices(), "secondary")), loadingLabel);
   try {
     // 兩支佇列查詢可並行：通知資料表由 create_app 在啟動時建好，讀取路徑不再執行 DDL，
     // 不會出現「database is locked」。
@@ -1064,12 +1076,23 @@ async function renderNotices() {
       api("/api/notifications/pending"), api("/api/notifications?limit=50")]);
     if (state.route !== route) return;            // 載入期間已切換頁面：不要覆寫當前畫面
     const selected = new Set();
+    const boxes = [];
+    const limitHint = el("p", "hint", `最多可選 ${BATCH_LIMIT} 宗個案；已達上限，取消選取後可再選。`);
+    limitHint.hidden = true;
+    // 佇列一次可載入 200 宗，但批次 API 上限 50：達到上限就停用未選取的核取方塊。
+    function syncSelectionLimit() {
+      const full = selected.size >= BATCH_LIMIT;
+      for (const [caseId, box] of boxes) box.disabled = full && !selected.has(caseId);
+      limitHint.hidden = !full;
+    }
     const rows = (pending.items || []).map((row) => {
       const check = input("checkbox");
       check.setAttribute("aria-label", `選取 ${row.app_id}`);
       check.addEventListener("change", () => {
         if (check.checked) selected.add(row.case_id); else selected.delete(row.case_id);
+        syncSelectionLimit();
       });
+      boxes.push([row.case_id, check]);
       return [check, valueText(row.app_id), valueText(row.title),
         valueText(row.applicant), timeText(row.decided_at)];
     });
@@ -1085,11 +1108,11 @@ async function renderNotices() {
       el("div", "actions",
         button("重新載入", () => renderNotices(), "secondary"),
         button("批次預覽", () => batchPreview([...selected]), "primary"))),
-      panel("待派發", pendingTable),
+      panel("待派發", el("div", "stack", limitHint, pendingTable)),
       panel("最近派發記錄", history));
   } catch (error) {
     if (state.route !== route) return;
-    show(messageBox(error.message, "error"));
+    showFailure("通知派發", error, () => renderNotices());
   }
 }
 
@@ -1098,8 +1121,14 @@ async function batchPreview(caseIds) {
     notices.replaceChildren(messageBox("請先選取至少一宗個案。", "error"));
     return;
   }
+  if (caseIds.length > BATCH_LIMIT) {
+    notices.replaceChildren(messageBox(BATCH_LIMIT_MESSAGE, "error"));
+    return;
+  }
+  const route = state.route;
   try {
     const data = await jsonRequest("/api/notifications/preview", "POST", { case_ids: caseIds });
+    if (state.route !== route) return;            // 已切換頁面：不要覆寫當前畫面
     // 逐案以 blockers 判斷可否派發：blocked 列可能仍帶 status "ok"，一律只看 blockers。
     const cards = (data.results || []).map((item) => {
       const blockers = item.blockers || [];
@@ -1113,19 +1142,34 @@ async function batchPreview(caseIds) {
           blockers.length ? messageBox(blockers.join("；"), "error") : el("p", "block-text", draft.body)));
     });
     const confirm = button("確認派發", async () => {
+      // 防守：即使批次預覽已被繞過，也不要送出超過上限的清單（服務端 422 只有英文訊息）。
+      if (caseIds.length > BATCH_LIMIT) {
+        notices.replaceChildren(messageBox(BATCH_LIMIT_MESSAGE, "error"));
+        return;
+      }
       try {
         const result = await jsonRequest("/api/notifications/dispatch", "POST", { case_ids: caseIds });
-        const summary = (result.results || []).map((item) => `${String(item.case_id || "").slice(0, 8)}：${
-          { created: "已排入佇列", duplicate: "已存在，未重複", blocked: "已阻斷" }[item.status] || item.status}`).join("；");
+        if (state.route !== route) return;        // 已切換頁面：不要蓋掉別的頁面或留下過期提示
+        const summary = (result.results || []).map((item) => {
+          const outcome = item.status === "created" ? "已排入佇列"
+            : item.status === "duplicate" ? `已有通知（${noticeStateLabel(item.notification?.state)}），未重複建立`
+            : item.status === "blocked" ? `已阻斷：${(item.blockers || []).join("；") || "原因未提供"}`
+            : valueText(item.status);
+          return `${String(item.case_id || "").slice(0, 8)}：${outcome}`;
+        }).join("；");
         notices.replaceChildren(messageBox(summary, "success"));
         renderNotices();
       } catch (error) {
         notices.replaceChildren(messageBox(error.message, "error"));
       }
     }, "primary");
-    show(viewTitle("批次派發預覽", "逐案核對後確認；已存在者不會重複建立。", confirm),
+    show(viewTitle("批次派發預覽", "逐案核對後確認；已存在者不會重複建立。",
+      el("div", "actions",
+        button("返回", () => renderNotices(), "secondary"),
+        confirm)),
       el("div", "stack", ...cards));
   } catch (error) {
+    if (state.route !== route) return;
     notices.replaceChildren(messageBox(error.message, "error"));
   }
 }
