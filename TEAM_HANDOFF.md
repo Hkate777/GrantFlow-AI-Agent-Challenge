@@ -1,7 +1,7 @@
 # GrantFlow · 團隊交接說明
 
 > 更新日期：2026-11-24 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執與通知派發都已併入**本地** `main`）
-> **現況如實（推送與 CI）**：工作區乾淨，但本地 `main` 目前比 `origin/main` **多 31 個提交且尚未 push**；遠端 `main` 停在 2026-11-22 的 P1-04 批次（`origin/main` 最新提交為「P1-04: reviewer assignment…」）。這些本地提交**沒有跑過 CI**——本文件舊版寫的「本地與遠端一致、CI 全綠」只適用於**已推送的舊批次**，不涵蓋 2026-11-23 之後的工作。推送前請先 `git fetch origin` 確認遠端，並以 `git rev-list --count origin/main..HEAD` 查看當時實際差距（本行數字會隨每次本地提交變動）；確切 HEAD 以 `git rev-parse HEAD` 為準，不在本文件寫死 SHA 以免自我過期。
+> **現況如實（推送與 CI）**：工作區乾淨，但本地 `main` 目前比 `origin/main` **多 34 個提交且尚未 push**；遠端 `main` 停在 2026-11-22 的 P1-04 批次（`origin/main` 最新提交為「P1-04: reviewer assignment…」）。這些本地提交**沒有跑過 CI**——本文件舊版寫的「本地與遠端一致、CI 全綠」只適用於**已推送的舊批次**，不涵蓋 2026-11-23 之後的工作。推送前請先 `git fetch origin` 確認遠端，並以 `git rev-list --count origin/main..HEAD` 查看當時實際差距（本行數字會隨每次本地提交變動）；確切 HEAD 以 `git rev-parse HEAD` 為準，不在本文件寫死 SHA 以免自我過期。
 > 倉庫：https://github.com/Hkate777/GrantFlow-AI-Agent-Challenge （舊名 KK_Garden，GitHub 自動重定向）
 > 本地檢出：`C:\Users\25345\Documents\New project\KK_Garden`
 > 本文件面向共同開發的隊友：專案現況、歷史線說明、如何接手、協作規範、風險與待辦。
@@ -13,7 +13,7 @@
 >
 > **最新進度（2026-11-23，企業級硬化批次）**：①**個案級授權**（P0-03 代碼側）——`reviewer` 角色的列表只回本人「已指派且未迴避」個案（分頁 `total` 同步），詳情/評審包/可追溯物料/管理報告一律 403；**遠端模式**下評審的批量 `PUT /scores` 改走身份綁定**單行 upsert**（不可整批覆寫、不可繞過指派→申報→評分三閘），admin 仍可更正。②**跨頁狀態一致**（P0-10 代碼側）——批次發現（重複/離羣）改按**計劃全集**以 SQLite JSON 投影計算，列表任一頁、詳情與評審包對同一案的 `status`/`holds` 完全一致（列表項亦回傳 `holds` 供核對；修復前分頁會出現「列表待簽發、詳情待人工覆核」）。③**P1-05 簽發 UI 明示**——新增「簽發要求」面板（評委最低人數／已指派未迴避／已提交評分，按評審身份去重，未達標說明尚欠幾人與其他待處理事項）。④**P0-08 遷移工具**——`scripts/migrate_cases.py` 回填舊個案 `program_snapshot`（dry-run 預設、自動備份、單一交易、冪等、缺計劃跳過）。⑤**P1-16 基礎**——真實瀏覽器 E2E（Playwright）覆蓋登入→收件→指派→申報→評分→覆核→簽發→解盲全流程。⑥修復 3 個實測 UI 缺陷：指派表單 `[object Promise]` 阻斷、簽發後前端未解盲、待辦事項重複前綴。⑦**獨立驗收後的補修**：1 個 high（`/traceability` 的確定性評分以全部評分為樣本，會把首位評審的逐維度原始分回給另一名評審 → 已改為簽發前只採本人評分行）、3 個 medium（本機批量評分回應未盲評、跨個案查重外洩其他申請編號、同名評審賬號令個案卡在 `invalid_scores`）、4 個 low（簽發要求面板按行數計人、審計標籤缺遷移事件、`_edit` 死碼、列表不帶 holds）均已修並補回歸。第二輪聚焦複核再發現 **N1**（可追溯依據卡仍帶出其他申請編號）、**N2**（前端批次評分／覆核／批核按鈕未按角色區分，operator 一按即 403）、**N3**（測試註解重複），亦已修；遮罩現由 `workspace.mask_foreign_app_ids()` 統一供應，詳情／評審包／可追溯三處共用。⑧**收件回執與權威收件時刻（P0-05 代碼側）**：個案入庫即寫 `intake`（回執編號、渠道、服務端時刻、計劃時區、內容摘要、郵件 Message-ID），`/receipt` 端點可查閱與下載文字回執（受個案級授權），截止判定改用計劃時區（`Program.timezone`）換算，不再沿用主機時區。
 >
-> **最新進度（2026-11-24，通知派發 P1-07/P1-08）**：簽發後的**正式結果通知改為持久佇列派發**——個案「通知與派發」分頁（預覽 → 確認派發 → 狀態／重送／取消／登記退信）與營運「通知派發」佇列頁（批次預覽與批次派發，單次上限 50 宗）。**預設 file transport 乾跑**：只寫 `.eml` 到 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄 `outbox/`），不對外寄信；SMTP 必須 `GRANTFLOW_NOTICE_TRANSPORT=smtp`＋`GRANTFLOW_OUTBOUND=1`＋`GRANTFLOW_SMTP_HOST`＋`GRANTFLOW_NOTICE_FROM`，遠端模式設定不全時啟動即失敗。背景 worker（預設 2 秒一輪、可設 `GRANTFLOW_WORKER_INTERVAL`）負責寄送、指數退避重試、判死與回收逾時 `sending`；派發與寄送結果都寫個案審計（actor「系統（通知）」）。權限：operator／approver（admin 放行），評審與財務連個案分頁與左欄入口都不可見。真實瀏覽器 E2E 已擴充到「簽發 → 預覽 → 確認派發 → 已寄出 → 檢查 outbox 的 `.eml` → 評審看不到派發分頁與入口」。另備**獨立 worker 腳本** `scripts/notice_worker.py`：可脫離 Web 程序常駐或以 `--once` 跑一輪，`--transport file` 只寫 outbox、完全不查 smtp 環境。
+> **最新進度（2026-11-24，通知派發 P1-07/P1-08）**：簽發後的**正式結果通知改為持久佇列派發**——個案「通知與派發」分頁（預覽 → 確認派發 → 狀態／重送／取消／登記退信）與營運「通知派發」佇列頁（批次預覽與批次派發，單次上限 50 宗）。**預設 file transport 乾跑**：只寫 `.eml` 到 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄 `outbox/`），不對外寄信；SMTP 必須 `GRANTFLOW_NOTICE_TRANSPORT=smtp`＋`GRANTFLOW_OUTBOUND=1`＋`GRANTFLOW_SMTP_HOST`＋`GRANTFLOW_NOTICE_FROM`，遠端模式設定不全時啟動即失敗。背景 worker（預設 2 秒一輪、可設 `GRANTFLOW_WORKER_INTERVAL`）負責寄送、指數退避重試、判死與回收逾時 `sending`；派發與寄送結果都寫個案審計（actor「系統（通知）」）。權限：operator／approver（admin 放行），評審與財務連個案分頁與左欄入口都不可見。真實瀏覽器 E2E 已擴充到「簽發 → 預覽 → 確認派發 → 已寄出 → 檢查 outbox 的 `.eml` → 評審看不到派發分頁與入口」。另備**獨立 worker 腳本** `scripts/notice_worker.py`：獨立於 Web 程序常駐或以 `--once` 跑一輪（有通知判死時退出碼 1，排程可據此告警），結果同樣回寫個案審計；`--transport file` 只寫 outbox、完全不查 smtp 環境。
 
 ---
 
@@ -25,7 +25,7 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 
 | 項目 | 現況 |
 |---|---|
-| 測試 | **331 passed + 9 skipped + 1 已知失敗（2026-11-24；`python -m pytest tests -q`）**——9 個 skip 為默認跳過的真實瀏覽器 E2E（1）、本機缺 opencc（6）、港/紐同日無法驗證跨日（2）；唯一失敗是 vault 檔案權限位的 Windows 環境差異（`st_mode` 無 POSIX 位元），與本輪改動無關。含 `test_assignments`／`test_case_scope`／`test_page_consistency`／`test_storage_projection`／`test_migration`／`test_receipt`／`test_notice`／`test_notice_api`／`test_delivery_queue` |
+| 測試 | **333 passed + 9 skipped + 1 已知失敗（2026-11-24；`python -m pytest tests -q`）**——9 個 skip 為默認跳過的真實瀏覽器 E2E（1）、本機缺 opencc（6）、港/紐同日無法驗證跨日（2）；唯一失敗是 vault 檔案權限位的 Windows 環境差異（`st_mode` 無 POSIX 位元），與本輪改動無關。含 `test_assignments`／`test_case_scope`／`test_page_consistency`／`test_storage_projection`／`test_migration`／`test_receipt`／`test_notice`／`test_notice_api`／`test_delivery_queue` |
 | 語言檢查 | 通過（OpenCC `s2hk` 警告模式；`data/demo` 舊簡體輸入已豁免；本輪新增檔案只觸發「查閱→查閲」同類誤判） |
 | Web 冒煙 | `/`、`app.js`、`styles.css`、`/api/program`、`/api/regions`、`/api/cases` 全 200 |
 | 兩線整合 | **已完成**：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
@@ -36,8 +36,8 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 | 字形標準化 | **15 地區**配置；OpenCC `s2hk`/`s2twp`/`t2s` 逐字精確標準化 + 香港標準字白名單；`detect_script` 支援 hant/hans/ja/ko/latin；端點 `/api/script/audit`、`/api/script/regions` |
 | 實測缺陷 | **4 個已修**（截止時間/評委人數/歷史包導出/列表分頁，見 §4）；2026-11-23 由真實瀏覽器 E2E 再發現並修復 3 個 UI 缺陷：指派評審表單被渲染成 `[object Promise]`（async editor 未 await）、簽發後評審前端未解盲、待辦事項重複 `[APP-…]` 前綴 |
 | 收件回執與時區 | **P0-05（代碼側）已落地**：收件即寫入 `intake`（回執編號 `GF-<收件日期>-<摘要前8碼>`、渠道、服務端時刻、計劃時區、內容摘要、郵件 Message-ID）；`GET /api/cases/{id}/receipt` 支援 JSON 與可下載文字回執，受個案級授權保護；截止判定改用 **`Program.timezone`**（IANA，預設 Asia/Hong_Kong）換算的當地日期，不再沿用主機時區；舊個案回執由既有欄位推導並標示 legacy。前端個案頁顯示回執編號、計劃時區收件時間、截止判定與「下載回執」。 |
-| 通知派發 | **P1-07／P1-08（代碼側）已落地**：個案「通知與派發」分頁（預覽→確認派發→狀態／重送／取消／登記退信）＋營運「通知派發」佇列頁（批次預覽與批次派發、單次上限 50 宗）。**狀態**：`queued → sending → sent／retry_wait／dead`，另有 `bounced`（人工登記退信）與 `cancelled`；每次嘗試另存一列於 `notification_attempts`。**預設 file transport**——只把 `.eml` 寫進 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄 `outbox/`），不對外寄信，屬本機乾跑。**SMTP 條件**：`GRANTFLOW_NOTICE_TRANSPORT=smtp` **且**`GRANTFLOW_OUTBOUND=1` **且**已設 `GRANTFLOW_SMTP_HOST` 與 `GRANTFLOW_NOTICE_FROM`（遠端模式設定不全或數值不合法時**啟動即失敗**；本機模式回落 file 並在啟動日誌逐行說明原因）。**worker**：程序內背景執行緒，`GRANTFLOW_WORKER` 預設開、`GRANTFLOW_WORKER_INTERVAL` 預設 2 秒（下限 0.1），每輪回收逾時 `sending`、依 `GRANTFLOW_NOTICE_MAX_ATTEMPTS`（預設 5）／`GRANTFLOW_NOTICE_BACKOFF_BASE`（預設 30 秒）／`GRANTFLOW_NOTICE_BACKOFF_CAP`（預設 3600 秒）指數退避。**獨立 worker 腳本**：`scripts/notice_worker.py` 可脫離 Web 程序常駐（Ctrl+C 結束）或以 `--once` 跑一輪，寄送參數沿用同一組環境變數；`--transport file` 直接建檔案型 outbox、完全不查環境（外殼殘留 smtp 設定也寄不出信），其餘情況才走與 `app.py` 相同的 transport 規則（遠端設定不全即退出碼 2）。**審計**：派發寫 `notice_queued`，worker 結果寫 `notice_sent`／`notice_failed`／`notice_dead`（actor「系統（通知）」，附通知編號），只寫審計、不遞增業務版本。**權限**：`ROLE_NOTICE = operator／approver`（admin 放行），評審與財務連個案分頁與左欄入口都看不到，服務端端點同為硬閘。 |
-| 合併狀態 | **代碼全部併入本地 `main`**；工作區乾淨，但本地 `main` 比 `origin/main` 多 31 個提交且**尚未 push**（見表頭「現況如實」，數字以 `git rev-list --count origin/main..HEAD` 為準），這些提交**未經 CI**；只有已推送的舊批次 CI 為綠。`v1.0.0`/`v1.1.0` tag 保留，v1.2.0 已移除，版本號現為 v1.1.0 |
+| 通知派發 | **P1-07／P1-08（代碼側）已落地**：個案「通知與派發」分頁（預覽→確認派發→狀態／重送／取消／登記退信）＋營運「通知派發」佇列頁（批次預覽與批次派發、單次上限 50 宗）。**狀態**：`queued → sending → sent／retry_wait／dead`，另有 `bounced`（人工登記退信）與 `cancelled`；每次嘗試另存一列於 `notification_attempts`。**預設 file transport**——只把 `.eml` 寫進 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄 `outbox/`），不對外寄信，屬本機乾跑。**SMTP 條件**：`GRANTFLOW_NOTICE_TRANSPORT=smtp` **且**`GRANTFLOW_OUTBOUND=1` **且**已設 `GRANTFLOW_SMTP_HOST` 與 `GRANTFLOW_NOTICE_FROM`（遠端模式設定不全或數值不合法時**啟動即失敗**；本機模式回落 file 並在啟動日誌逐行說明原因）。**worker**：程序內背景執行緒，`GRANTFLOW_WORKER` 預設開、`GRANTFLOW_WORKER_INTERVAL` 預設 2 秒（下限 0.1），每輪回收逾時 `sending`、依 `GRANTFLOW_NOTICE_MAX_ATTEMPTS`（預設 5）／`GRANTFLOW_NOTICE_BACKOFF_BASE`（預設 30 秒）／`GRANTFLOW_NOTICE_BACKOFF_CAP`（預設 3600 秒）指數退避。**獨立 worker 腳本**：`scripts/notice_worker.py` 獨立於 Web 程序常駐（Ctrl+C 結束）或以 `--once` 跑一輪，寄送參數沿用同一組環境變數，並用同一份回呼把結果回寫個案審計（actor「系統（通知）」，附通知編號）；`--once` 有通知判死時退出碼 1，`--transport file` 直接建檔案型 outbox、完全不查環境（外殼殘留 smtp 設定也寄不出信），其餘情況才走與 `app.py` 相同的 transport 規則（遠端設定不全即退出碼 2）。**審計**：派發寫 `notice_queued`，worker 結果寫 `notice_sent`／`notice_failed`／`notice_dead`（actor「系統（通知）」，附通知編號），只寫審計、不遞增業務版本。**權限**：`ROLE_NOTICE = operator／approver`（admin 放行），評審與財務連個案分頁與左欄入口都看不到，服務端端點同為硬閘。 |
+| 合併狀態 | **代碼全部併入本地 `main`**；工作區乾淨，但本地 `main` 比 `origin/main` 多 34 個提交且**尚未 push**（見表頭「現況如實」，數字以 `git rev-list --count origin/main..HEAD` 為準），這些提交**未經 CI**；只有已推送的舊批次 CI 為綠。`v1.0.0`/`v1.1.0` tag 保留，v1.2.0 已移除，版本號現為 v1.1.0 |
 | 人工驗收 | 真實瀏覽器 E2E（Playwright，`tests/test_browser_e2e.py`，默認 skip）已可重跑；真實 OCR、機構資料、人工工時基線仍待驗收 |
 | 審評整改 | P0-01～07、11 的代碼項均已修（依賴鎖定、演示入口、統一評估口徑、簽發快照、自報日期移除、台帳額度/未來日期/往返保真、本地賬號+HTTP Basic+服務端操作者+停用即時生效、**角色授權矩陣 P0-07**）；剩餘 P0 多為機構人工項（OIDC/SSO、環境分離、備份演練、審計獨立保存） |
 
@@ -76,7 +76,7 @@ git fetch origin; git switch main             # 新工作從 main 開分支
 
 # 依賴：Python 3.11（CI 與本次實測）；opencc 為可選（語言檢查用）
 python -m pip install -r requirements.txt
-python -m pytest tests -q                     # 應 331 passed + 9 skipped（缺 opencc）；vault 權限位 1 項 Windows 環境差異
+python -m pytest tests -q                     # 應 333 passed + 9 skipped（缺 opencc）；vault 權限位 1 項 Windows 環境差異
 python scripts/check_language.py              # 應通過（警告模式）
 
 # Web 工作台（獨立臨時 DB）
@@ -148,7 +148,7 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 **提交規範**：commit 用繁體中文補英文前綴（`feat:`/`fix:`/`docs:`）；**禁止提交** `.env`、任何本地 DB（`output/` 已被忽略）、任何真實機構資料；改 `Program`/`check.py`/`review.py` 必須附全套測試與語言檢查結果。**推送前必先 `git fetch origin` 確認遠端 SHA**（見 §2 第 5 點教訓）；git 的 GnuTLS 後推送不穩時改用 GitHub Git Data API。`main` 已打 `v1.0.0`/`v1.1.0` tag——正式版本變更走 PR + 新 tag，不急於升版。
 
 **PR 檢查清單**：
-- [ ] `python -m pytest tests -q` 331 passed + 9 skipped（1 個 Windows vault 權限位失敗為已知環境差異）
+- [ ] `python -m pytest tests -q` 333 passed + 9 skipped（1 個 Windows vault 權限位失敗為已知環境差異）
 - [ ] `node --check web/app.js` 通過；涉及界面者另跑 `GRANTFLOW_E2E=1 python -m pytest tests/test_browser_e2e.py -q`
 - [ ] `scripts/check_language.py` 通過/無新增警告
 - [ ] CLI 煙測 + Web 冒煙各跑一次
@@ -239,8 +239,8 @@ configs/program_demo.yaml     示範計劃（HK-ACC-2027）
 configs/campus_pilot.yaml     校園試點計劃（第二套規則）
 configs/regions/*.yaml        15 地區配置
 web/                  前端（app.js/index.html/styles.css）
-scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填） / notice_worker.py（獨立通知 worker：常駐或 --once，--transport file 只寫 outbox、不查環境）
-tests/                331 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration/test_receipt/test_notice/test_notice_api/test_delivery_queue；test_browser_e2e 默認 skip，設 GRANTFLOW_E2E=1 才跑）
+scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填） / notice_worker.py（獨立通知 worker：常駐或 --once，結果回寫個案審計，--transport file 只寫 outbox、不查環境）
+tests/                333 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration/test_receipt/test_notice/test_notice_api/test_delivery_queue；test_browser_e2e 默認 skip，設 GRANTFLOW_E2E=1 才跑）
 docs/                 architecture.md / deployment.md / proposal-outline.md / RELEASE_NOTES_v1.0~v1.1
 Dockerfile / docker-compose.yml  非 root 容器、/data 持久卷、健康檢查
 deploy/               fly.toml / render.yaml 雲端部署範例
@@ -250,7 +250,7 @@ deploy/               fly.toml / render.yaml 雲端部署範例
 
 ## 10. 接手第一天建議
 
-1. `git switch main && git pull` → `python -m pytest tests -q`（應 331 passed + 9 skipped，vault 權限位 1 項為 Windows 已知差異；E2E 另設 `GRANTFLOW_E2E=1` 才跑）；異地啟動見 `docs/deployment.md`。
+1. `git switch main && git pull` → `python -m pytest tests -q`（應 333 passed + 9 skipped，vault 權限位 1 項為 Windows 已知差異；E2E 另設 `GRANTFLOW_E2E=1` 才跑）；異地啟動見 `docs/deployment.md`。
 2. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
 3. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。
 4. 讀 [全面審評與改進清單](<C:/Users/25345/Documents/New project/GrantFlow_全面审评与改进清单.md>) 的 P0 表，認領剩餘的人工項（OIDC/SSO、環境分離、備份演練）或 P0-08 遷移腳本。

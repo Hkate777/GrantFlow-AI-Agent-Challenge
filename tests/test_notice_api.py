@@ -417,6 +417,16 @@ def test_notice_worker_lifespan_starts_and_stops(tmp_path, monkeypatch, capsys):
     assert not worker.is_alive()
 
 
+def _worker_module():
+    """以檔案路徑載入 ``scripts/notice_worker.py``（scripts 不是套件）。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "notice_worker", BASE / "scripts" / "notice_worker.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_worker_script_imports_and_dry_runs(tmp_path, monkeypatch):
     """獨立 worker 腳本可 import 並對空資料庫乾跑；--transport file 不依環境挑選。
 
@@ -424,11 +434,7 @@ def test_worker_script_imports_and_dry_runs(tmp_path, monkeypatch):
     就可能真的寄信給申請人：故把 select_transport 換成「一叫即失敗」，證明 --transport
     file 完全不查環境（Task 8 的 E2E 亦按同一原則固定 file）。
     """
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "notice_worker", BASE / "scripts" / "notice_worker.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _worker_module()
 
     def _boom(*_args, **_kwargs):
         raise AssertionError("--transport file 不得依環境挑選 transport")
@@ -446,3 +452,52 @@ def test_worker_script_imports_and_dry_runs(tmp_path, monkeypatch):
     assert code == 0
     assert database.exists()                      # 乾跑也要建表，佇列頁才查得到
     assert not list(outbox.glob("*.eml"))         # 空佇列不應寫出任何郵件
+
+
+def test_worker_script_writes_case_audit_and_outbox(tmp_path):
+    """腳本送出的結果必須回寫個案審計：獨立 worker 沒有 app.py 掛的同一個回呼。
+
+    漏了回呼時佇列會變 `sent`、outbox 也有 `.eml`，但個案頁永遠看不到「通知已寄出」，
+    等於把「寄送結果寫審計」的承諾吃掉一半。
+    """
+    database = tmp_path / "cases.sqlite3"
+    client = _client(database)
+    signed = _sign_case(client)
+    notice_id = client.post(
+        f"/api/cases/{signed['id']}/notifications").json()["notification"]["id"]
+
+    outbox = tmp_path / "outbox"
+    code = _worker_module().main(["--db", str(database), "--once", "--transport", "file",
+                                  "--outbox", str(outbox)])
+    assert code == 0
+    assert [path.name for path in outbox.glob("*.eml")] == [f"{notice_id}.eml"]
+
+    audit = client.get(f"/api/cases/{signed['id']}").json()["audit"]
+    sent = [row for row in audit if row["action"] == "notice_sent"]
+    assert len(sent) == 1
+    assert (sent[0]["actor"], sent[0]["detail"].endswith(f"（{notice_id}）")) == (
+        "系統（通知）", True)
+
+
+def test_worker_script_once_returns_one_when_notice_dead(tmp_path, capsys):
+    """--once 有通知判死時回 1（排程要能告警），且判死同樣留下 audit、不寫 .eml。"""
+    database = tmp_path / "cases.sqlite3"
+    client = _client(database)
+    signed = _sign_case(client)
+    notice_id = client.post(
+        f"/api/cases/{signed['id']}/notifications").json()["notification"]["id"]
+    # 弄壞收件人資料：transport 判 permanent → 同一輪即判死，檔案型 outbox 寫不出任何信。
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE notifications SET recipients_json='不是 JSON' WHERE id=?",
+                           (notice_id,))
+
+    outbox = tmp_path / "outbox"
+    code = _worker_module().main(["--db", str(database), "--once", "--transport", "file",
+                                  "--outbox", str(outbox)])
+    assert code == 1
+    assert "判死" in capsys.readouterr().out
+    assert not list(outbox.glob("*.eml"))
+
+    audit = client.get(f"/api/cases/{signed['id']}").json()["audit"]
+    dead = [row for row in audit if row["action"] == "notice_dead"]
+    assert len(dead) == 1 and dead[0]["actor"] == "系統（通知）"
