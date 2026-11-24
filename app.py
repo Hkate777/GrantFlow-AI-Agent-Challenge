@@ -286,7 +286,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         print(f"[auth] 初始管理員：admin / {created['admin']}（請立即記錄並更換口令）")
         if "demo" in created:
             print("[auth] 本機演示賬號已建立（口令 demo）；遠端部署會自動停用。")
-    workspace = Workspace(CaseStore(database), _programs(configs or BASE / "configs"))
+    workspace = Workspace(CaseStore(database), _programs(configs or BASE / "configs"),
+                          notices=(configs or BASE / "configs") / "notices")
 
     def _reviewer_account(reviewer_id: str) -> dict:
         """P1-04：指派前對 auth 校驗——賬號須存在、為 reviewer 角色且啓用中。"""
@@ -300,6 +301,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                   dependencies=[Depends(_auth_guard)])
     api.add_middleware(TrustedHostMiddleware, allowed_hosts=list(runtime.allowed_hosts))
     api.state.auth = auth_store  # P0-06：guard 與 auth 端點共用身份存儲
+    api.state.workspace = workspace  # 通知端點（Task 6）與 lifespan 掛勾共用同一個工作台
     api.state.runtime = runtime
     limiter = RateLimiter(runtime.rate_per_minute)
     reputation = IPReputation(runtime.auth_fail_limit, runtime.ban_minutes)

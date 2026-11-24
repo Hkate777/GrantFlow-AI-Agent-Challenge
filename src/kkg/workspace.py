@@ -9,12 +9,14 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from . import delivery
 from .check import check_completeness
 from .extract import cross_verify, extract_fields
 from .llm import MockLLM
 from .money import parse_hkd
 from .models import (Application, Document, DocType, EvidenceSpan, Finding, FindingType, Milestone,
                      ReviewScore, Severity, identity_key)
+from .notice import NoticeConfig, build_draft, load_notice_config
 from .output_gate import gate_text
 from .pipeline import Pipeline
 from .program import Program
@@ -122,9 +124,12 @@ def mask_foreign_app_ids(rows: list[dict], app_id: str) -> list[dict]:
 
 
 class Workspace:
-    def __init__(self, store: CaseStore, programs: dict[str, Program]):
+    def __init__(self, store: CaseStore, programs: dict[str, Program],
+                 notices: Path | None = None):
         self.store = store
         self.programs = programs
+        # 屬性名不留 notices：與下面的 notices() 佇列查詢方法同名會把方法遮蔽掉。
+        self.notice_dir = Path(notices) if notices is not None else Path("configs") / "notices"
 
     def program(self, program_id: str) -> Program:
         try:
@@ -266,6 +271,8 @@ class Workspace:
         display_program = program or self._snapshot_program(case)
         return {
             "id": case["id"], "app_id": app["app_id"], "program_id": app["program"], "title": app["title"],
+            # 通知主旨用計劃名稱（缺配置時退回計劃編號），與 notice.build_draft 的取值一致。
+            "program_name": program.name if program else app["program"],
             "applicant": app["applicant"], "email": app["email"], "team": app["team"], "fields": app["fields"],
             "channel": case["channel"], "revision": case["revision"], "received_at": case["received_at"],
             "intake": _intake_view(case, display_program),
@@ -377,6 +384,153 @@ class Workspace:
         if hits:
             gated["gate_hits"] = hits
         return gated
+
+    # ---------- P1-07/P1-08：通知預覽、派發與佇列 ----------
+
+    NOTICE_ACTIVE_STATES = ("queued", "sending", "sent", "retry_wait", "dead", "bounced")
+
+    def _notice_config(self, program_id: str) -> NoticeConfig:
+        return load_notice_config(self.notice_dir, program_id)
+
+    def _case_detail(self, case_id: str) -> tuple[dict, NoticeConfig]:
+        """個案詳情（含簽發時的評估與通知正文）與其計劃層通知配置。"""
+        detail, _ = self.get(case_id)
+        return detail, self._notice_config(detail["program_id"])
+
+    def notice_preview(self, case_id: str) -> dict:
+        """預覽通知草稿：未簽發或收件人無效時不拋錯，原因一律放進 blockers 供畫面顯示。
+
+        真正派發時才以 WorkspaceConflict 攔下（見 notice_dispatch），預覽與派發的
+        這個差別是刻意的：預覽要能解釋「為什麼現在不能寄」。
+        """
+        detail, config = self._case_detail(case_id)
+        draft = build_draft(detail, config)
+        return {"case_id": case_id, "app_id": detail["app_id"],
+                "program_id": detail["program_id"],
+                "draft": {"recipients": [asdict(row) for row in draft.recipients],
+                          "subject": draft.subject, "body": draft.body},
+                "blockers": list(draft.blockers)}
+
+    def notice_dispatch(self, case_id: str, actor: str) -> dict:
+        """派發通知：以冪等鍵寫入佇列，重複呼叫回傳既有記錄（created=False）。
+
+        與預覽的差別是這裡不接受任何阻斷原因——未簽發或收件人無效一律衝突，
+        避免把半成品的通知送進佇列。冪等鍵相同時不覆寫既有通知，也不重複稽核。
+        """
+        actor = _actor(actor)
+        detail, config = self._case_detail(case_id)
+        draft = build_draft(detail, config)
+        if draft.blockers:
+            raise WorkspaceConflict("；".join(draft.blockers))
+        body_hash = hashlib.sha256(draft.body.encode("utf-8")).hexdigest()
+        with self.store.transaction(write=True) as connection:
+            case = self.store.get(connection, case_id)
+            notification, created = delivery.insert_notification(
+                connection, case_id=case_id, decision_at=draft.decision_at,
+                rule_version=draft.rule_version,
+                recipients=json.dumps([asdict(row) for row in draft.recipients],
+                                      ensure_ascii=False),
+                subject=draft.subject, body=draft.body, body_hash=body_hash,
+                idempotency_key=draft.idempotency_key, created_by=actor)
+            if created:
+                _event(case, "notice_queued", actor,
+                       f"通知已排入派發佇列（{notification['id']}）。")
+                self.store.update(connection, case)
+        return {"created": created, "notification": notification}
+
+    def notices(self, *, states=None, case_id=None, limit=None, offset=0) -> dict:
+        """通知清單：states 為 None 不篩選，空序列表示不合乎任何狀態（與 delivery 同語意）。"""
+        with self.store.transaction() as connection:
+            items = delivery.list_notifications(connection, states=states, case_id=case_id,
+                                                limit=limit, offset=offset)
+            total = delivery.count_notifications(connection, states=states, case_id=case_id)
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+    def pending_notices(self, limit: int = 200, offset: int = 0) -> dict:
+        """已簽發但沒有有效通知（或最後一條已取消）的個案。"""
+        with self.store.transaction() as connection:
+            cases = self.store.list(connection)
+            active = {row["case_id"] for row in delivery.list_notifications(
+                connection, states=list(self.NOTICE_ACTIVE_STATES))}
+        items = []
+        for case in cases:
+            if not case.get("decision") or case["id"] in active:
+                continue
+            app = _application(case)
+            items.append({"case_id": case["id"], "app_id": app.app_id,
+                          "program_id": app.program, "title": app.title,
+                          "applicant": app.applicant, "email": app.email,
+                          "decided_at": case["decision"].get("at", "")})
+        return {"items": items[offset:offset + limit], "total": len(items)}
+
+    def notice_detail(self, notification_id: str) -> dict:
+        """單一通知含嘗試記錄（寄送結果、傳送憑證與退信說明都在同一處）。"""
+        with self.store.transaction() as connection:
+            row = delivery.get_notification(connection, notification_id)
+            if row is None:
+                raise ValueError("找不到通知記錄。")
+            attempts = [dict(zip(("id", "notification_id", "attempt_no", "transport",
+                                  "started_at", "finished_at", "outcome", "detail",
+                                  "remote_ref"), values))
+                        for values in connection.execute(
+                            "SELECT id, notification_id, attempt_no, transport, started_at, "
+                            "finished_at, outcome, detail, remote_ref FROM notification_attempts "
+                            "WHERE notification_id=? ORDER BY attempt_no", (notification_id,))]
+        return {**row, "attempts": attempts}
+
+    def notice_retry(self, notification_id: str, actor: str) -> dict:
+        """人工重送：只有死信或已取消的通知可重排，重設計數與錯誤摘要。"""
+        actor = _actor(actor)
+        with self.store.transaction(write=True) as connection:
+            row = delivery.get_notification(connection, notification_id)
+            if row is None:
+                raise ValueError("找不到通知記錄。")
+            # 狀態守衛由 delivery 的 CAS 承擔：失敗即代表狀態已被改動。
+            if not delivery.requeue_notification(connection, notification_id, _now()):
+                raise WorkspaceConflict("只有死信或已取消的通知可以重送。")
+            case = self.store.get(connection, row["case_id"])
+            _event(case, "notice_queued", actor, f"通知重送（{notification_id}）。")
+            self.store.update(connection, case)
+            return delivery.get_notification(connection, notification_id)
+
+    def notice_cancel(self, notification_id: str, actor: str, reason: str) -> dict:
+        """取消尚未寄出的通知（已寄出或判死後改登記退信）。"""
+        actor, reason = _actor(actor), _reason(reason)
+        with self.store.transaction(write=True) as connection:
+            row = delivery.get_notification(connection, notification_id)
+            if row is None:
+                raise ValueError("找不到通知記錄。")
+            if row["state"] not in {"queued", "retry_wait"}:
+                raise WorkspaceConflict("只有未發送的通知可以取消。")
+            if not delivery.mark_cancelled(connection, notification_id, reason=reason):
+                raise WorkspaceConflict("通知狀態已變更，請重新載入後再操作。")
+            case = self.store.get(connection, row["case_id"])
+            _event(case, "notice_cancelled", actor, reason)
+            self.store.update(connection, case)
+            return delivery.get_notification(connection, notification_id)
+
+    def notice_bounce(self, notification_id: str, actor: str, note: str) -> dict:
+        """登記退信：只有已寄出或判死的通知可轉，交由人工決定是否重送。"""
+        actor, note = _actor(actor), _reason(note)
+        with self.store.transaction(write=True) as connection:
+            row = delivery.get_notification(connection, notification_id)
+            if row is None:
+                raise ValueError("找不到通知記錄。")
+            if row["state"] not in {"sent", "dead"}:
+                raise WorkspaceConflict("只有已寄出或死信的通知可以登記退信。")
+            if not delivery.mark_bounced(connection, notification_id, note=note):
+                raise WorkspaceConflict("通知狀態已變更，請重新載入後再操作。")
+            case = self.store.get(connection, row["case_id"])
+            _event(case, "notice_bounced", actor, note)
+            self.store.update(connection, case)
+            return delivery.get_notification(connection, notification_id)
+
+    def append_audit(self, case_id: str, action: str, actor: str, detail: str) -> None:
+        """補記稽核事件（worker 的寄送結果掛勾）：只動審計，不遞增業務版本。"""
+        with self.store.transaction(write=True) as connection:
+            case = self.store.get(connection, case_id)
+            _event(case, action, actor, detail)
+            self.store.update(connection, case)
 
     def submit(self, metadata: dict, files: list[tuple[str, bytes]], channel: str,
                *, actor: str | None = None, message_id: str = "") -> dict:
