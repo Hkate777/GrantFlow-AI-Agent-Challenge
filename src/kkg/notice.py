@@ -1,11 +1,16 @@
 """正式結果通知：計劃層配置、收件人與正文草稿、冪等鍵（P1-07/P1-08）。"""
 from __future__ import annotations
 
+import email.policy
 import hashlib
 import json
 import re
+import smtplib
+import ssl
 from dataclasses import dataclass
+from email.message import EmailMessage
 from pathlib import Path
+from typing import Protocol
 
 from .models import identity_key
 
@@ -145,3 +150,132 @@ def _subject_part(value) -> str:
     if value is None:
         return ""
     return " ".join(re.sub(r"[\r\n\t]+", " ", str(value)).split())
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    outcome: str          # sent | retryable | permanent
+    detail: str = ""
+    remote_ref: str = ""
+
+
+class Transport(Protocol):
+    name: str
+    def send(self, notification: dict, from_address: str) -> DeliveryResult: ...
+
+
+def _message(notification: dict, from_address: str) -> EmailMessage:
+    message = EmailMessage()
+    recipients = json.loads(notification.get("recipients_json") or "[]")
+    message["From"] = from_address
+    message["To"] = ", ".join(row["address"] for row in recipients if row.get("kind") == "applicant")
+    cc = [row["address"] for row in recipients if row.get("kind") == "cc"]
+    if cc:
+        message["Cc"] = ", ".join(cc)
+    message["Subject"] = notification.get("subject", "")
+    message["Message-ID"] = f"<{notification.get('id', 'notice')}@{from_address.split('@')[-1]}>"
+    message.set_content(notification.get("body", ""), subtype="plain", charset="utf-8")
+    return message
+
+
+class FileTransport:
+    name = "file"
+
+    def __init__(self, directory: Path, from_address: str = "grantflow@localhost"):
+        self.directory = Path(directory)
+        self.from_address = from_address
+
+    def send(self, notification: dict, from_address: str) -> DeliveryResult:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"{notification['id']}.eml"
+        if not path.exists():
+            # outbox 檔案要能直接用文字編輯器檢視，所以標頭與正文一律以 UTF-8 直寫；
+            # 經 SMTP 寄送時仍用預設政策（RFC 2047 編碼），兼容不支援 SMTPUTF8 的伺服器。
+            message = _message(notification, from_address or self.from_address)
+            path.write_bytes(message.as_bytes(policy=email.policy.SMTPUTF8))
+        return DeliveryResult("sent", "已寫入檔案型 outbox。", str(path))
+
+
+class FakeTransport:
+    name = "fake"
+
+    def __init__(self, outcomes: list[str] | None = None):
+        self.outcomes = list(outcomes or [])
+        self.messages: list[dict] = []
+
+    def send(self, notification: dict, from_address: str) -> DeliveryResult:
+        self.messages.append(notification)
+        outcome = self.outcomes.pop(0) if self.outcomes else "sent"
+        return DeliveryResult(outcome, f"fake:{outcome}", f"fake:{len(self.messages)}")
+
+
+class SmtpTransport:
+    name = "smtp"
+
+    def __init__(self, host: str, port: int, *, starttls: bool, username: str,
+                 password: str, timeout: float, from_address: str):
+        self.host, self.port, self.starttls = host, port, starttls
+        self.username, self.password, self.timeout = username, password, timeout
+        self.from_address = from_address
+
+    def send(self, notification: dict, from_address: str) -> DeliveryResult:
+        message = _message(notification, from_address or self.from_address)
+        try:
+            with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as client:
+                client.ehlo()
+                if self.starttls:
+                    client.starttls(context=ssl.create_default_context())
+                    client.ehlo()
+                if self.username:
+                    client.login(self.username, self.password)
+                client.send_message(message)
+        except smtplib.SMTPRecipientsRefused as exc:
+            return DeliveryResult("permanent", f"收件人被拒：{_short(exc)}")
+        except smtplib.SMTPSenderRefused as exc:
+            return DeliveryResult("permanent", f"寄件人被拒：{_short(exc)}")
+        except smtplib.SMTPResponseException as exc:
+            outcome = "permanent" if exc.smtp_code >= 500 else "retryable"
+            return DeliveryResult(outcome, f"SMTP {exc.smtp_code}")
+        except (smtplib.SMTPException, OSError, TimeoutError) as exc:
+            return DeliveryResult("retryable", f"連線或傳輸失敗：{_short(exc)}")
+        return DeliveryResult("sent", "", message["Message-ID"])
+
+
+def _short(exc: Exception) -> str:
+    return str(exc)[:200]
+
+
+def select_transport(env: dict, *, remote_access: bool, outbox_dir: Path
+                     ) -> tuple[Transport, list[str]]:
+    """依環境變數選 transport：預設 file；smtp 需 OUTBOUND=1 與完整設定。"""
+    notes: list[str] = []
+    requested = (env.get("GRANTFLOW_NOTICE_TRANSPORT") or "file").strip().casefold()
+    outbound = (env.get("GRANTFLOW_OUTBOUND") or "").strip() == "1"
+    host = (env.get("GRANTFLOW_SMTP_HOST") or "").strip()
+    from_address = (env.get("GRANTFLOW_NOTICE_FROM") or "").strip()
+    if requested == "file":
+        notes.append("未啟用 smtp，通知只寫入檔案型 outbox；如需寄信請設 "
+                     "GRANTFLOW_NOTICE_TRANSPORT=smtp 與 GRANTFLOW_OUTBOUND=1。")
+        return FileTransport(outbox_dir, from_address or "grantflow@localhost"), notes
+    if requested != "smtp":
+        raise ValueError(f"不支援的通知 transport：{requested}")
+    if not outbound:
+        message = "未設 GRANTFLOW_OUTBOUND=1，smtp 不會啟用"
+        if remote_access:
+            raise ValueError(message + "（遠端部署必須明確設定或改用 file）。")
+        notes.append(message + "；已回落 file transport。")
+        return FileTransport(outbox_dir, from_address or "grantflow@localhost"), notes
+    if not host or not from_address:
+        message = "smtp 需設定 GRANTFLOW_SMTP_HOST 與 GRANTFLOW_NOTICE_FROM"
+        if remote_access:
+            raise ValueError(message + "。")
+        notes.append(message + "；已回落 file transport。")
+        return FileTransport(outbox_dir, from_address or "grantflow@localhost"), notes
+    transport = SmtpTransport(
+        host, int(env.get("GRANTFLOW_SMTP_PORT") or 587),
+        starttls=(env.get("GRANTFLOW_SMTP_STARTTLS") or "1") == "1",
+        username=(env.get("GRANTFLOW_SMTP_USER") or "").strip(),
+        password=(env.get("GRANTFLOW_SMTP_PASSWORD") or ""),
+        timeout=float(env.get("GRANTFLOW_SMTP_TIMEOUT") or 30),
+        from_address=from_address)
+    return transport, notes

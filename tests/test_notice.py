@@ -1,10 +1,13 @@
 """P1-07/P1-08：通知配置與草稿組裝（不觸網、不落庫）。"""
 import json
+import smtplib
 from pathlib import Path
 
 import pytest
 
-from kkg.notice import NoticeConfig, build_draft, load_notice_config
+from kkg.notice import (DeliveryResult, FakeTransport, FileTransport, NoticeConfig,
+                        SmtpTransport, build_draft, load_notice_config,
+                        select_transport)
 
 
 def _detail(*, signed=True, email="applicant@example.test", notice="通過。總分 84.5"):
@@ -158,4 +161,145 @@ def test_subject_rejects_header_breaks(tmp_path):
     draft = build_draft(detail, load_notice_config(tmp_path, "HK-ACC-2027"))
     assert "\r" not in draft.subject and "\n" not in draft.subject
     assert "加速計劃 X 申請結果通知（APP-1 Bcc: evil@example.test）" in draft.subject
+
+
+def _notification():
+    return {"id": "n-1", "case_id": "case-1", "subject": "結果通知",
+            "body": "正文", "recipients_json": json.dumps(
+                [{"kind": "applicant", "address": "a@example.test", "source": "x"}])}
+
+
+def test_file_transport_writes_eml_without_overwrite(tmp_path):
+    transport = FileTransport(tmp_path)
+    result = transport.send(_notification(), "grantflow@example.test")
+    assert isinstance(result, DeliveryResult)
+    assert result.outcome == "sent"
+    path = tmp_path / "n-1.eml"
+    text = path.read_text(encoding="utf-8")
+    assert "Subject: 結果通知" in text
+    assert "a@example.test" in text
+    assert "Message-ID:" in text
+    again = transport.send(_notification(), "grantflow@example.test")
+    assert again.outcome == "sent" and again.remote_ref == str(path)
+
+
+def test_file_transport_does_not_rewrite_existing_file(tmp_path):
+    path = tmp_path / "n-1.eml"
+    path.write_text("舊內容", encoding="utf-8")
+    result = FileTransport(tmp_path).send(_notification(), "grantflow@example.test")
+    assert result.outcome == "sent" and path.read_text(encoding="utf-8") == "舊內容"
+
+
+def test_fake_transport_records_messages():
+    transport = FakeTransport()
+    assert transport.send(_notification(), "f@example.test").outcome == "sent"
+    assert len(transport.messages) == 1
+
+
+def test_fake_transport_plays_back_scripted_outcomes():
+    transport = FakeTransport(["retryable", "permanent"])
+    assert transport.send(_notification(), "f@example.test").outcome == "retryable"
+    assert transport.send(_notification(), "f@example.test").outcome == "permanent"
+    assert len(transport.messages) == 2
+
+
+def test_smtp_transport_classifies_errors(monkeypatch):
+    class FakeSMTP:
+        code = 250
+        def __init__(self, host, port, timeout=30): pass
+        def ehlo(self): pass
+        def starttls(self, context=None): pass
+        def login(self, user, password): pass
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def send_message(self, message, from_addr=None, to_addrs=None):
+            if self.code >= 500:
+                raise smtplib.SMTPResponseException(self.code, b"rejected")
+            if self.code >= 400:
+                raise smtplib.SMTPResponseException(self.code, b"try later")
+        def quit(self): pass
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    transport = SmtpTransport("mail.example.test", 25, starttls=False, username="",
+                              password="", timeout=5, from_address="n@example.test")
+    assert transport.send(_notification(), "n@example.test").outcome == "sent"
+    FakeSMTP.code = 451
+    assert transport.send(_notification(), "n@example.test").outcome == "retryable"
+    FakeSMTP.code = 550
+    assert transport.send(_notification(), "n@example.test").outcome == "permanent"
+
+
+def test_smtp_transport_treats_connection_failure_as_retryable(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(smtplib, "SMTP", refuse)
+    transport = SmtpTransport("mail.example.test", 25, starttls=False, username="",
+                              password="", timeout=5, from_address="n@example.test")
+    result = transport.send(_notification(), "n@example.test")
+    assert result.outcome == "retryable" and "connection refused" in result.detail
+
+
+def test_smtp_transport_starttls_and_login_path(monkeypatch):
+    calls = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=30):
+            calls.append(("connect", host, port, timeout))
+        def ehlo(self): calls.append(("ehlo",))
+        def starttls(self, context=None): calls.append(("starttls", context is not None))
+        def login(self, user, password): calls.append(("login", user, password))
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def send_message(self, message, from_addr=None, to_addrs=None):
+            calls.append(("send", from_addr, to_addrs))
+        def quit(self): pass
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    transport = SmtpTransport("mail.example.test", 587, starttls=True, username="user",
+                              password="pw", timeout=7, from_address="n@example.test")
+    result = transport.send(_notification(), "")
+    assert result.outcome == "sent" and result.remote_ref == "<n-1@example.test>"
+    assert [call[0] for call in calls] == [
+        "connect", "ehlo", "starttls", "ehlo", "login", "send"]
+    assert ("connect", "mail.example.test", 587, 7) in calls
+    assert ("starttls", True) in calls and ("login", "user", "pw") in calls
+
+
+def test_select_transport_defaults_to_file(tmp_path):
+    transport, notes = select_transport({}, remote_access=False, outbox_dir=tmp_path)
+    assert transport.name == "file" and notes
+    assert isinstance(transport, FileTransport) and transport.directory == tmp_path
+
+
+def test_select_transport_requires_outbound_for_smtp(tmp_path):
+    env = {"GRANTFLOW_NOTICE_TRANSPORT": "smtp", "GRANTFLOW_SMTP_HOST": "mail.example.test"}
+    transport, notes = select_transport(env, remote_access=False, outbox_dir=tmp_path)
+    assert transport.name == "file" and any("OUTBOUND" in note for note in notes)
+    with pytest.raises(ValueError, match="OUTBOUND"):
+        select_transport(env, remote_access=True, outbox_dir=tmp_path)
+
+
+def test_select_transport_falls_back_locally_without_host_or_from(tmp_path):
+    env = {"GRANTFLOW_NOTICE_TRANSPORT": "smtp", "GRANTFLOW_OUTBOUND": "1",
+           "GRANTFLOW_SMTP_HOST": "mail.example.test"}
+    transport, notes = select_transport(env, remote_access=False, outbox_dir=tmp_path)
+    assert transport.name == "file" and any("GRANTFLOW_NOTICE_FROM" in note for note in notes)
+    with pytest.raises(ValueError, match="GRANTFLOW_NOTICE_FROM"):
+        select_transport(env, remote_access=True, outbox_dir=tmp_path)
+
+
+def test_select_transport_returns_smtp_when_fully_configured(tmp_path):
+    env = {"GRANTFLOW_NOTICE_TRANSPORT": "smtp", "GRANTFLOW_OUTBOUND": "1",
+           "GRANTFLOW_SMTP_HOST": "mail.example.test", "GRANTFLOW_SMTP_PORT": "2525",
+           "GRANTFLOW_SMTP_STARTTLS": "0", "GRANTFLOW_NOTICE_FROM": "n@example.test"}
+    transport, notes = select_transport(env, remote_access=True, outbox_dir=tmp_path)
+    assert transport.name == "smtp" and notes == []
+    assert transport.host == "mail.example.test" and transport.port == 2525
+    assert transport.starttls is False and transport.from_address == "n@example.test"
+
+
+def test_select_transport_rejects_unknown_name(tmp_path):
+    with pytest.raises(ValueError, match="transport"):
+        select_transport({"GRANTFLOW_NOTICE_TRANSPORT": "smpt"}, remote_access=False,
+                         outbox_dir=tmp_path)
 
