@@ -122,6 +122,13 @@ def test_load_notice_config_allows_footer_newlines_but_blanks_are_empty(tmp_path
     assert config.subject_prefix == ""
 
 
+def test_load_notice_config_whitespace_only_footer_is_empty(tmp_path):
+    folder = tmp_path / "notices"
+    folder.mkdir()
+    (folder / "BLANKFOOT.yaml").write_text('footer: "   "\n', encoding="utf-8")
+    assert load_notice_config(folder, "BLANKFOOT").footer == ""
+
+
 def test_draft_blocks_invalid_applicant_email(tmp_path):
     draft = build_draft(_detail(email="not-an-email"), load_notice_config(tmp_path, "HK-ACC-2027"))
     assert any("申請人電郵格式無效" in item for item in draft.blockers)
