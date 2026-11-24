@@ -1,6 +1,7 @@
 # GrantFlow · 團隊交接說明
 
-> 更新日期：2026-11-24 ｜ **主線 `main`**（所有整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派與通知派發均已併入；本地與遠端一致、CI 全綠；確切 HEAD 以 `git rev-parse HEAD` 及遠端 `main` 分支為準，不在本文件寫死 SHA 以免自我過期）
+> 更新日期：2026-11-24 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執與通知派發都已併入**本地** `main`）
+> **現況如實（推送與 CI）**：工作區乾淨，但本地 `main` 目前比 `origin/main` **多 31 個提交且尚未 push**；遠端 `main` 停在 2026-11-22 的 P1-04 批次（`origin/main` 最新提交為「P1-04: reviewer assignment…」）。這些本地提交**沒有跑過 CI**——本文件舊版寫的「本地與遠端一致、CI 全綠」只適用於**已推送的舊批次**，不涵蓋 2026-11-23 之後的工作。推送前請先 `git fetch origin` 確認遠端，並以 `git rev-list --count origin/main..HEAD` 查看當時實際差距（本行數字會隨每次本地提交變動）；確切 HEAD 以 `git rev-parse HEAD` 為準，不在本文件寫死 SHA 以免自我過期。
 > 倉庫：https://github.com/Hkate777/GrantFlow-AI-Agent-Challenge （舊名 KK_Garden，GitHub 自動重定向）
 > 本地檢出：`C:\Users\25345\Documents\New project\KK_Garden`
 > 本文件面向共同開發的隊友：專案現況、歷史線說明、如何接手、協作規範、風險與待辦。
@@ -35,8 +36,8 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 | 字形標準化 | **15 地區**配置；OpenCC `s2hk`/`s2twp`/`t2s` 逐字精確標準化 + 香港標準字白名單；`detect_script` 支援 hant/hans/ja/ko/latin；端點 `/api/script/audit`、`/api/script/regions` |
 | 實測缺陷 | **4 個已修**（截止時間/評委人數/歷史包導出/列表分頁，見 §4）；2026-11-23 由真實瀏覽器 E2E 再發現並修復 3 個 UI 缺陷：指派評審表單被渲染成 `[object Promise]`（async editor 未 await）、簽發後評審前端未解盲、待辦事項重複 `[APP-…]` 前綴 |
 | 收件回執與時區 | **P0-05（代碼側）已落地**：收件即寫入 `intake`（回執編號 `GF-<收件日期>-<摘要前8碼>`、渠道、服務端時刻、計劃時區、內容摘要、郵件 Message-ID）；`GET /api/cases/{id}/receipt` 支援 JSON 與可下載文字回執，受個案級授權保護；截止判定改用 **`Program.timezone`**（IANA，預設 Asia/Hong_Kong）換算的當地日期，不再沿用主機時區；舊個案回執由既有欄位推導並標示 legacy。前端個案頁顯示回執編號、計劃時區收件時間、截止判定與「下載回執」。 |
-| 通知派發 | **P1-07／P1-08（代碼側）已落地**：個案「通知與派發」分頁（預覽→確認派發→狀態／重送／取消／登記退信）＋營運「通知派發」佇列頁（批次預覽與批次派發、單次上限 50 宗）。**狀態**：`queued → sending → sent／retry_wait／dead`，另有 `bounced`（人工登記退信）與 `cancelled`；每次嘗試另存一列於 `notification_attempts`。**預設 file transport**——只把 `.eml` 寫進 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄 `outbox/`），不對外寄信，屬本機乾跑。**SMTP 條件**：`GRANTFLOW_NOTICE_TRANSPORT=smtp` **且**`GRANTFLOW_OUTBOUND=1` **且**已設 `GRANTFLOW_SMTP_HOST` 與 `GRANTFLOW_NOTICE_FROM`（遠端模式設定不全或數值不合法時**啟動即失敗**；本機模式回落 file 並在啟動日誌逐行說明原因）。**worker**：程序內背景執行緒，`GRANTFLOW_WORKER` 預設開、`GRANTFLOW_WORKER_INTERVAL` 預設 2 秒（下限 0.1），每輪回收逾時 `sending`、依 `_NOTICE_MAX_ATTEMPTS`/`_NOTICE_BACKOFF_BASE`/`_NOTICE_BACKOFF_CAP` 指數退避。**審計**：派發寫 `notice_queued`，worker 結果寫 `notice_sent`／`notice_failed`／`notice_dead`（actor「系統（通知）」，附通知編號），只寫審計、不遞增業務版本。**權限**：`ROLE_NOTICE = operator／approver`（admin 放行），評審與財務連個案分頁與左欄入口都看不到，服務端端點同為硬閘。 |
-| 合併狀態 | **全部併入 `main`**；本地與遠端 tree 一致、工作區乾淨、CI 全綠（確切 SHA 見 `git rev-parse HEAD`）；`v1.0.0`/`v1.1.0` tag 保留，v1.2.0 已移除，版本號現為 v1.1.0 |
+| 通知派發 | **P1-07／P1-08（代碼側）已落地**：個案「通知與派發」分頁（預覽→確認派發→狀態／重送／取消／登記退信）＋營運「通知派發」佇列頁（批次預覽與批次派發、單次上限 50 宗）。**狀態**：`queued → sending → sent／retry_wait／dead`，另有 `bounced`（人工登記退信）與 `cancelled`；每次嘗試另存一列於 `notification_attempts`。**預設 file transport**——只把 `.eml` 寫進 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄 `outbox/`），不對外寄信，屬本機乾跑。**SMTP 條件**：`GRANTFLOW_NOTICE_TRANSPORT=smtp` **且**`GRANTFLOW_OUTBOUND=1` **且**已設 `GRANTFLOW_SMTP_HOST` 與 `GRANTFLOW_NOTICE_FROM`（遠端模式設定不全或數值不合法時**啟動即失敗**；本機模式回落 file 並在啟動日誌逐行說明原因）。**worker**：程序內背景執行緒，`GRANTFLOW_WORKER` 預設開、`GRANTFLOW_WORKER_INTERVAL` 預設 2 秒（下限 0.1），每輪回收逾時 `sending`、依 `GRANTFLOW_NOTICE_MAX_ATTEMPTS`（預設 5）／`GRANTFLOW_NOTICE_BACKOFF_BASE`（預設 30 秒）／`GRANTFLOW_NOTICE_BACKOFF_CAP`（預設 3600 秒）指數退避。**審計**：派發寫 `notice_queued`，worker 結果寫 `notice_sent`／`notice_failed`／`notice_dead`（actor「系統（通知）」，附通知編號），只寫審計、不遞增業務版本。**權限**：`ROLE_NOTICE = operator／approver`（admin 放行），評審與財務連個案分頁與左欄入口都看不到，服務端端點同為硬閘。 |
+| 合併狀態 | **代碼全部併入本地 `main`**；工作區乾淨，但本地 `main` 比 `origin/main` 多 31 個提交且**尚未 push**（見表頭「現況如實」，數字以 `git rev-list --count origin/main..HEAD` 為準），這些提交**未經 CI**；只有已推送的舊批次 CI 為綠。`v1.0.0`/`v1.1.0` tag 保留，v1.2.0 已移除，版本號現為 v1.1.0 |
 | 人工驗收 | 真實瀏覽器 E2E（Playwright，`tests/test_browser_e2e.py`，默認 skip）已可重跑；真實 OCR、機構資料、人工工時基線仍待驗收 |
 | 審評整改 | P0-01～07、11 的代碼項均已修（依賴鎖定、演示入口、統一評估口徑、簽發快照、自報日期移除、台帳額度/未來日期/往返保真、本地賬號+HTTP Basic+服務端操作者+停用即時生效、**角色授權矩陣 P0-07**）；剩餘 P0 多為機構人工項（OIDC/SSO、環境分離、備份演練、審計獨立保存） |
 
@@ -47,8 +48,9 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 這個倉庫早期經歷過**三條線**，但**已全部收斂到單一 `main`**。接手前請理解拓撲：
 
 ```
-main  ← [主線] 唯一主線：本地與遠端一致、CI 全綠（HEAD 見 git rev-parse）
+main  ← [主線] 唯一主線：本地進度領先 `origin/main`（2026-11-23 起的批次尚未 push；現況見表頭與 §1）
    │              近期自上而下：字形 → 安全 → 角色矩陣（隊友）→ 去emoji/日韓字形 → 地區時區
+   │              → 企業級硬化（P0-03/10、P1-05）→ 收件回執（P0-05）→ 通知派發（P1-07/08）
    │              tag：v1.0.0 / v1.1.0（v1.2.0 已移除）
    │
    ├── codex/complete-scenario-16 (1744ba3)  ← 已淘汰、僅供歷史對照

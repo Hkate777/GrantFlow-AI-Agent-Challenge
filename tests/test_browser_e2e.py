@@ -132,7 +132,11 @@ def live_server():
         "GRANTFLOW_DB": str(workdir / "cases.sqlite3"),
         "GRANTFLOW_BOOTSTRAP_PASSWORD": "e2e-bootstrap-pass",
         # 通知派發：worker 明確開啟（conftest 為單元測試設 0），0.2 秒一輪，
-        # 寄送端為檔案型 outbox——不觸外網、也不依賴 SMTP 設定。
+        # 寄送端固定為檔案型 outbox——不觸外網、也不依賴 SMTP 設定。
+        # transport 必須在這裡覆寫（不是 setdefault）：開發機殼層可能已設
+        # GRANTFLOW_NOTICE_TRANSPORT=smtp 與 GRANTFLOW_OUTBOUND=1，沿用就會真的寄信。
+        "GRANTFLOW_NOTICE_TRANSPORT": "file",
+        "GRANTFLOW_OUTBOUND": "",
         "GRANTFLOW_OUTBOX_DIR": str(workdir / "outbox"),
         "GRANTFLOW_WORKER": "1",
         "GRANTFLOW_WORKER_INTERVAL": "0.2",
@@ -486,7 +490,8 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
         # 10. reviewer_demo：簽發後再看同一個案 → 盲評解除；派發入口按角色隱藏
         reviewer_page.reload()
         expect(reviewer_page.get_by_role("heading", name=CASE_TITLE, level=1)).to_be_visible()
-        # 通知含申請人聯絡方式與結果內容：評審既無分頁、也無左欄入口（服務端 ROLE_NOTICE 為硬閘）
+        # 這裡只驗證 UI 可見性（分頁與左欄入口都不渲染）；服務端 403 的角色矩陣由
+        # tests/test_notice_api.py 覆蓋（本測試不重複打 API 權限）。
         expect(reviewer_page.get_by_role("tab", name="通知與派發")).to_have_count(0)
         expect(reviewer_page.get_by_role("link", name="通知派發")).to_have_count(0)
         _open_review_tab(reviewer_page, expect)
@@ -501,7 +506,8 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
         expect(reviewer_page.get_by_text(f"[{APP_ID}] 歸檔評審資料包與審計日誌",
                                         exact=True)).to_be_visible()
 
-        _save_screenshot(operator, "operator-signed-case")
+        # operator 的頁面此時停在「通知與派發」分頁（已寄出），截圖標籤照實命名。
+        _save_screenshot(operator, "operator-after-notice-dispatch")
         _save_screenshot(approver, "approver-signed-case")
         _save_screenshot(reviewer_page, "reviewer-after-sign")
     except BaseException:
