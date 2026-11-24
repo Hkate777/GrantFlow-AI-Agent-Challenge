@@ -7,6 +7,7 @@ worker 的案例（Task 6）。單元測試一律不啟背景 worker：``_client
 import base64
 import json
 import shutil
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -364,6 +365,16 @@ def test_notice_api_unknown_ids_are_404(tmp_path):
     # 不存在的個案：預覽與派發都屬「找不到」。
     assert client.get("/api/cases/no-such-case/notice-preview").status_code == 404
     assert client.post("/api/cases/no-such-case/notifications").status_code == 404
+
+
+def test_app_creates_notice_schema_before_any_request(tmp_path):
+    """啟動即在寫入交易內建表：讀取路徑不再執行 DDL，並行 GET 才不會 database is locked。"""
+    database = tmp_path / "startup.sqlite3"
+    app.create_app(database, start_worker=False)          # 刻意完全不發任何請求
+    with sqlite3.connect(database) as connection:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"notifications", "notification_attempts"} <= tables
 
 
 def test_notice_worker_disabled_by_default(tmp_path):

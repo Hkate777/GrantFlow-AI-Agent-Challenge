@@ -186,6 +186,28 @@ def test_schema_and_insert_roll_back_with_caller(tmp_path):
         assert delivery.count_notifications(connection) == 0
 
 
+def test_ensure_schema_is_read_only_when_tables_exist(tmp_path):
+    """既有資料表不得在讀取路徑重跑 DDL：deferred 交易升級為寫入會撞上 database is locked。"""
+    store = _store(tmp_path)
+    with store.transaction(write=True) as connection:
+        delivery.ensure_schema(connection)
+    with store.transaction(write=True) as holder:          # 另一條連線持有 RESERVED 鎖
+        assert holder.execute("SELECT 1").fetchone() == (1,)
+        with store.transaction() as reader:                # deferred 讀取交易
+            executed = []
+            reader.set_trace_callback(executed.append)
+            before = reader.total_changes
+            delivery.ensure_schema(reader)
+            assert delivery.list_notifications(reader) == []
+            reader.set_trace_callback(None)
+            assert reader.total_changes == before          # 讀取路徑沒有任何列寫入
+    statements = [statement.strip() for statement in executed if statement.strip()]
+    ddl = [statement for statement in statements
+           if statement.upper().startswith(("CREATE", "ALTER", "DROP"))]
+    assert not ddl, f"讀取路徑不得執行 DDL：{ddl}"
+    assert statements, "ensure_schema 應先查 sqlite_master 判斷資料表是否齊備"
+
+
 def test_stale_sending_is_reported(tmp_path):
     store = _store(tmp_path)
     row = _insert(store)

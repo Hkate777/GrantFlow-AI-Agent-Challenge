@@ -66,12 +66,26 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+TABLES = ("notifications", "notification_attempts")
+
+
 def ensure_schema(connection: sqlite3.Connection) -> None:
-    """建立通知佇列資料表；每次呼叫皆為冪等，可安全用於既有資料庫。
+    """建立通知佇列資料表；資料表齊備時只做一次讀取，不在讀取交易內執行 DDL。
+
+    讀取路徑（list/find/count/due）都會呼叫本函式。若每次都執行 ``CREATE TABLE``，
+    deferred 交易會在讀取途中升級為寫入，與另一條連線的寫入互斥時 SQLite 立刻回
+    ``database is locked``（busy timeout 對「讀取交易升級」幫不上忙）。因此先查
+    ``sqlite_master``，齊備即返回；缺表時才建表（啟動時由 ``create_app`` 在寫入
+    交易內先建好，見 app.py）。
 
     逐句 execute（不用 executescript）：executescript 會先隱含提交呼叫端已開啟的
     交易，使後續寫入失去交易保護；逐句執行讓建表加入呼叫端的交易，回滾時一併復原。
     """
+    found = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        f"AND name IN ({','.join('?' * len(TABLES))})", TABLES)}
+    if found.issuperset(TABLES):
+        return
     for statement in SCHEMA:
         connection.execute(statement)
 

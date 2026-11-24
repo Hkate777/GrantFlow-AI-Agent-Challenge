@@ -28,7 +28,7 @@ sys.path.insert(0, str(BASE / "src"))
 
 from kkg import __version__
 from kkg.auth import AccountDisabled, AuthError, AuthStore, Forbidden, Identity
-from kkg.delivery import DeliveryWorker, MissingNotification
+from kkg.delivery import DeliveryWorker, MissingNotification, ensure_schema
 from kkg.guard import review_output, scan_prompt_injection
 from kkg.llm import MockLLM, get_llm
 from kkg.models import Finding, FindingType, Milestone, ReviewScore, Severity, identity_key
@@ -319,6 +319,11 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     notices_dir = (configs or BASE / "configs") / "notices"
     workspace = Workspace(CaseStore(database), _programs(configs or BASE / "configs"),
                           notices=notices_dir)
+    # 通知佇列資料表在啟動時一次建好（寫入交易）。讀取路徑只查 sqlite_master、不再執行
+    # DDL：並行讀取各自把 deferred 交易升級成寫入時，SQLite 會立刻回 database is locked，
+    # 令首次進入佇列頁拿到 500（busy timeout 救不了讀取升級）。
+    with workspace.store.transaction(write=True) as connection:
+        ensure_schema(connection)
 
     # 通知傳送端只解析一次：lifespan 的 worker 與端點共用同一實例。
     outbox_dir = Path(os.environ.get("GRANTFLOW_OUTBOX_DIR")
