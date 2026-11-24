@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .models import identity_key
+
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_SUBJECT = 200
 MAX_FOOTER = 2000
@@ -25,12 +27,14 @@ class NoticeConfig:
     cc: tuple[str, ...] = ()
 
 
-def _text(value, limit: int, label: str) -> str:
+def _text(value, limit: int, label: str, *, single_line: bool = True) -> str:
     """配置文字原樣保留（前綴尾隨空白屬排版），只有純空白視為未設定。"""
     if value is None:
         return ""
     if not isinstance(value, str) or len(value) > limit:
         raise ValueError(f"{label} 必須是不超過 {limit} 字元的文字。")
+    if single_line and ("\r" in value or "\n" in value):
+        raise ValueError(f"{label} 不得包含換行。")
     return value if value.strip() else ""
 
 
@@ -60,7 +64,7 @@ def load_notice_config(directory: Path, program_id: str) -> NoticeConfig:
         program_id=program_id,
         subject_prefix=_text(raw.get("subject_prefix"), MAX_SUBJECT, "subject_prefix"),
         from_name=_text(raw.get("from_name"), MAX_SUBJECT, "from_name"),
-        footer=_text(raw.get("footer"), MAX_FOOTER, "footer"),
+        footer=_text(raw.get("footer"), MAX_FOOTER, "footer", single_line=False),
         cc=tuple(cc),
     )
 
@@ -95,6 +99,7 @@ def build_draft(detail: dict, config: NoticeConfig, *, from_address: str = "") -
     if not notice_text.strip():
         blockers.append("簽發記錄沒有可用的通知正文。")
     applicant = (detail.get("email") or "").strip()
+    applicant_key = identity_key(applicant) if applicant else ""
     recipients: list[Recipient] = []
     if not applicant:
         blockers.append("個案沒有申請人電郵，無法派發。")
@@ -103,13 +108,13 @@ def build_draft(detail: dict, config: NoticeConfig, *, from_address: str = "") -
     else:
         recipients.append(Recipient("applicant", applicant, "application.email"))
     for address in config.cc:
-        if address.casefold() == applicant.casefold():
+        if applicant_key and identity_key(address) == applicant_key:
             continue
         recipients.append(Recipient("cc", address, "notice.cc"))
     if not recipients:
         blockers.append("沒有有效收件人。")
 
-    subject = f"{config.subject_prefix}{_program_name(detail)} 申請結果通知（{detail.get('app_id', '')}）"
+    subject = f"{config.subject_prefix}{_program_name(detail)} 申請結果通知（{_subject_part(detail.get('app_id'))}）"
     parts = [notice_text.strip()]
     if config.footer:
         parts.append(config.footer)
@@ -118,7 +123,7 @@ def build_draft(detail: dict, config: NoticeConfig, *, from_address: str = "") -
     key_source = json.dumps({
         "case_id": detail.get("id", ""),
         "decision_at": decision.get("at", ""),
-        "recipients": sorted(row.address.casefold() for row in recipients),
+        "recipients": sorted(identity_key(row.address) for row in recipients),
         "subject": subject,
         "body_hash": hashlib.sha256(body.encode("utf-8")).hexdigest(),
     }, ensure_ascii=False, sort_keys=True)
@@ -132,4 +137,11 @@ def build_draft(detail: dict, config: NoticeConfig, *, from_address: str = "") -
 
 
 def _program_name(detail: dict) -> str:
-    return (detail.get("program_name") or detail.get("program_id") or "").strip()
+    return _subject_part(detail.get("program_name") or detail.get("program_id"))
+
+
+def _subject_part(value) -> str:
+    """主旨是由外部欄位拼出的單行標頭：一律收斂空白，杜絕 CR/LF 標頭注入。"""
+    if value is None:
+        return ""
+    return " ".join(re.sub(r"[\r\n\t]+", " ", str(value)).split())
