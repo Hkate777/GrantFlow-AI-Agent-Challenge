@@ -34,7 +34,7 @@
 
 ## 3. 架構
 
-新增 `src/kkg/delivery.py`（模板、收件人、冪等鍵、transport、worker），與既有 `workspace.py`／`storage.py` 同層；資料表與個案同一個 SQLite 資料庫、同一交易邊界。
+新增 `src/kkg/notice.py`（配置、收件人、草稿與冪等鍵、transport）與 `src/kkg/delivery.py`（兩張表、佇列操作、worker），與既有 `workspace.py`／`storage.py` 同層；資料表與個案同一個 SQLite 資料庫、同一交易邊界。
 
 ```
 簽發 decision（既有）
