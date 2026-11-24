@@ -12,6 +12,10 @@
 - 只走真實 UI：HTTP Basic 由 browser context 的 http_credentials 提供，導航用 hash
   路由，示範個案經左欄「匯入示範個案」按鈕載入；斷言以使用者可見文字為主。
 - 失敗時把每個角色頁面的截圖寫到 ``output/e2e/``（該目錄已在 .gitignore）並印出路徑。
+- 通知派發段（P1-07/P1-08）以**檔案型 outbox** 驗證背景 worker：伺服器子行程顯式
+  ``GRANTFLOW_WORKER=1``（conftest 為單元測試把 worker 關成 0）、
+  ``GRANTFLOW_WORKER_INTERVAL=0.2``、``GRANTFLOW_OUTBOX_DIR=<臨時目錄>/outbox``；
+  UI 出現「已寄出」後再檢查 outbox 真的寫出了 ``.eml``，全程不對外寄信。
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from email import policy as email_policy
+from email.parser import BytesParser
 from pathlib import Path
 
 import pytest
@@ -36,6 +42,8 @@ SHOTS = REPO / "output" / "e2e"
 # 因此經辦須先登記人工覆核，主管才可簽發；本測試照真實流程走完，不改資料。
 APP_ID = "APP-2027-001"
 CASE_TITLE = "面向中小企的AI合規文書助手"
+# 示範個案申請人電郵（data/demo/applications/app001/meta.json）：通知的收件人。
+APPLICANT_EMAIL = "contact@qiming-tech.hk"
 
 # 演示賬號口令一律 demo（src/kkg/auth.py ensure_defaults）。
 REVIEWERS = (
@@ -123,6 +131,11 @@ def live_server():
         **os.environ,
         "GRANTFLOW_DB": str(workdir / "cases.sqlite3"),
         "GRANTFLOW_BOOTSTRAP_PASSWORD": "e2e-bootstrap-pass",
+        # 通知派發：worker 明確開啟（conftest 為單元測試設 0），0.2 秒一輪，
+        # 寄送端為檔案型 outbox——不觸外網、也不依賴 SMTP 設定。
+        "GRANTFLOW_OUTBOX_DIR": str(workdir / "outbox"),
+        "GRANTFLOW_WORKER": "1",
+        "GRANTFLOW_WORKER_INTERVAL": "0.2",
         "PYTHONIOENCODING": "utf-8",
     }
     base_url = f"http://127.0.0.1:{port}"
@@ -188,6 +201,30 @@ def _open_review_tab(page, expect) -> None:
     tab = page.get_by_role("tab", name="評審與批核")
     tab.click()
     expect(tab).to_have_attribute("aria-selected", "true")
+
+
+def _wait_for_notice_state(page, expect, label: str, *, timeout_ms: int = 15000) -> None:
+    """等背景 worker 推進通知狀態：個案頁不會自己刷新，故輪詢重載並重開分頁。
+
+    單用 ``expect(...).to_be_visible(timeout=…)`` 只會等 DOM 變化；「已寄出」是伺服器端
+    worker（``GRANTFLOW_WORKER_INTERVAL=0.2``）非同步寫入的結果，頁面必須重新取資料
+    才看得到，因此在期限內反覆「重載 → 開分頁 → 檢查狀態」。
+    """
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        badge = page.get_by_text(label)
+        if badge.count():
+            expect(badge.first).to_be_visible()
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"{timeout_ms / 1000:.0f} 秒內未見通知狀態「{label}」；"
+                f"頁面文字（節錄）：{page.locator('body').inner_text()[:800]}")
+        page.reload()
+        _open_demo_case(page, expect)
+        page.get_by_role("tab", name="通知與派發").click()
+        # 分頁是非同步載入：先等面板真的畫出來，下一輪的狀態檢查才有意義。
+        expect(page.get_by_role("heading", name="通知與派發")).to_be_visible()
 
 
 def _panel_by_heading(page, expect, title: str):
@@ -289,7 +326,7 @@ def _save_screenshot(page, label: str) -> Path | None:
 # ---------- 端到端流程 ----------
 
 def test_grantflow_review_to_signed_decision(live_server, browser):
-    """operator 收件/指派 → 兩名評審申報與評分 → 經辦覆核 → 主管簽發 → 盲評解除。"""
+    """operator 收件/指派 → 兩名評審申報與評分 → 經辦覆核 → 主管簽發 → 通知派發 → 盲評解除。"""
     expect = PW[1]
     base_url = live_server["base_url"]
     contexts: list = []
@@ -405,9 +442,53 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
         _expect_signoff_requirement(approver, expect, badge_text="已簽發")  # 批核後斷言
         expect(approver.get_by_text("個案已簽發，評審記錄已鎖定。")).to_be_visible()
 
-        # 8. reviewer_demo：簽發後再看同一個案 → 盲評解除（多行評分與加權總分可見）
+        # 8. operator：簽發後「通知與派發」→ 預覽草稿 → 確認派發（檔案型 outbox，不觸外網）
+        operator.reload()
+        expect(operator.get_by_role("heading", name=CASE_TITLE, level=1)).to_be_visible()
+        notice_tab = operator.get_by_role("tab", name="通知與派發")
+        expect(notice_tab).to_be_visible()
+        notice_tab.click()
+        expect(notice_tab).to_have_attribute("aria-selected", "true")
+        expect(operator.get_by_text("尚未派發")).to_be_visible()
+
+        operator.get_by_role("button", name="預覽並派發").click()
+        preview = _panel_by_heading(operator, expect, "派發預覽")
+        # 收件人必須是示範申請人的真實電郵，不是佔位文字（預覽＝實際將寄出的草稿）
+        expect(_pair_value(preview, expect, "收件人")).to_have_text(APPLICANT_EMAIL)
+        subject = _pair_value(preview, expect, "主旨")
+        expect(subject).to_contain_text("申請結果通知")
+        expect(subject).to_contain_text(APP_ID)
+        operator.get_by_role("button", name="確認派發").click()
+        expect(operator.locator("#notices")).to_contain_text("已排入派發佇列")
+        _save_screenshot(operator, "operator-notice-queued")
+
+        # 9. 背景 worker 把佇列寫進檔案型 outbox：UI 出現「已寄出」（非同步，最多等 15 秒）
+        _wait_for_notice_state(operator, expect, "已寄出")
+        _save_screenshot(operator, "operator-notice-sent")
+        # 狀態是 API 端可見的結果；這裡另外證明 worker 真的寫出了 .eml（不只是排隊）
+        outbox = live_server["workdir"] / "outbox"
+        emls = sorted(outbox.glob("*.eml"))
+        assert emls, f"檔案型 outbox 沒有寫出任何 .eml：{outbox}"
+        parsed = {path.name: BytesParser(policy=email_policy.default).parsebytes(path.read_bytes())
+                  for path in emls}
+        matched = [name for name, message in parsed.items()
+                   if APPLICANT_EMAIL in str(message["To"] or "")
+                   and APP_ID in str(message["Subject"] or "")]
+        assert matched, (
+            "outbox 的 .eml 不含申請人電郵與申請編號："
+            + "；".join(f"{name} To={message['To']!r} Subject={message['Subject']!r}"
+                       for name, message in parsed.items()))
+        sent_mail = parsed[matched[0]]
+        assert "申請結果通知" in str(sent_mail["Subject"] or ""), sent_mail["Subject"]
+        assert "不代表受理" in sent_mail.get_content(), "通知正文缺回執聲明"
+        print(f"[e2e] 通知已寫入檔案型 outbox：{outbox}（{len(emls)} 個 .eml，含 {matched[0]}）")
+
+        # 10. reviewer_demo：簽發後再看同一個案 → 盲評解除；派發入口按角色隱藏
         reviewer_page.reload()
         expect(reviewer_page.get_by_role("heading", name=CASE_TITLE, level=1)).to_be_visible()
+        # 通知含申請人聯絡方式與結果內容：評審既無分頁、也無左欄入口（服務端 ROLE_NOTICE 為硬閘）
+        expect(reviewer_page.get_by_role("tab", name="通知與派發")).to_have_count(0)
+        expect(reviewer_page.get_by_role("link", name="通知派發")).to_have_count(0)
         _open_review_tab(reviewer_page, expect)
         expect(reviewer_page.get_by_text("已批核").first).to_be_visible()
         expect(reviewer_page.get_by_text("加權總分（滿分 100）")).to_be_visible()

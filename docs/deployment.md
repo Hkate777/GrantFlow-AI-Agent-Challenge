@@ -32,8 +32,34 @@
 | `GRANTFLOW_AUTH_FAIL_LIMIT` | 連續 401/403 達此數即封鎖 | `10` |
 | `GRANTFLOW_BAN_MINUTES` | 封鎖持續分鐘數 | `15` |
 | `GRANTFLOW_PUBLIC_ORIGINS` | 額外允許的寫入 Origin；留空即只接受同源 | 空 |
+| `GRANTFLOW_NOTICE_TRANSPORT` | 通知傳送端：`file`（寫入 outbox 檔案，乾跑）或 `smtp` | `file` |
+| `GRANTFLOW_OUTBOUND` | 設為 `1` 才允許 smtp **真正對外寄信**；未設時 smtp 一律不啟用 | 空 |
+| `GRANTFLOW_SMTP_HOST` | SMTP 伺服器主機名（`smtp` 模式必填） | 空 |
+| `GRANTFLOW_SMTP_PORT` | SMTP 連線埠 | `587` |
+| `GRANTFLOW_SMTP_STARTTLS` | STARTTLS；只有 `0`/`false`/`no`/`off` 會關閉，其餘一律要求 TLS | 開啟 |
+| `GRANTFLOW_SMTP_USER` | SMTP 登入帳號；留空即匿名寄送 | 空 |
+| `GRANTFLOW_SMTP_PASSWORD` | SMTP 登入口令（只從環境變數讀取，不寫入版本庫、也不落日誌） | 空 |
+| `GRANTFLOW_SMTP_TIMEOUT` | SMTP 連線／讀寫逾時（秒） | `30` |
+| `GRANTFLOW_NOTICE_FROM` | 通知寄件人地址（`smtp` 模式必填） | 空 |
+| `GRANTFLOW_OUTBOX_DIR` | 檔案型 outbox 目錄（`.eml` 落盤處；含申請人電郵與結果正文） | 資料庫同目錄 `outbox/` |
+| `GRANTFLOW_WORKER` | 背景派發 worker：`1` 啟用、`0` 停用 | `1` |
+| `GRANTFLOW_WORKER_INTERVAL` | worker 每輪間隔秒數（下限 `0.1`，避免緊密輪詢） | `2` |
+| `GRANTFLOW_NOTICE_MAX_ATTEMPTS` | 單一通知最多嘗試次數，耗盡即判死（`dead`）待人工處理 | `5` |
+| `GRANTFLOW_NOTICE_BACKOFF_BASE` | 重試退避基數（秒），實際延遲為 base × 2^(n-1) | `30` |
+| `GRANTFLOW_NOTICE_BACKOFF_CAP` | 重試退避上限（秒） | `3600` |
+| `GRANTFLOW_NOTICE_SEND_TIMEOUT` | 判定 `sending` 逾時的秒數；逾時由下一輪回收並算一次嘗試 | `120` |
 
 數值變數會被夾在合理範圍內，例如連線埠限制在 1 至 65535，避免誤設造成服務異常。
+
+## 二之一、通知寄送
+
+通知派發預設是**乾跑**：`GRANTFLOW_NOTICE_TRANSPORT=file`，已簽發個案的結果通知只寫成 `.eml` 到 `GRANTFLOW_OUTBOX_DIR`（預設與資料庫同目錄的 `outbox/`），完全不對外寄信，也不需任何 SMTP 設定。這適合演示、決賽現場與本機驗收；要查看實際寄出的內容，直接以文字編輯器開啟該目錄的 `.eml`。
+
+要真正寄信，**四個條件必須同時成立**：`GRANTFLOW_NOTICE_TRANSPORT=smtp`、`GRANTFLOW_OUTBOUND=1`、`GRANTFLOW_SMTP_HOST` 已設、`GRANTFLOW_NOTICE_FROM` 已設（寄件人）。`GRANTFLOW_SMTP_USER`/`GRANTFLOW_SMTP_PASSWORD` 可留空（匿名寄送），但多數機構 SMTP 需要認證；`GRANTFLOW_SMTP_STARTTLS` 預設要求 TLS，只有明確設為 `0`/`false`/`no`/`off` 才會關閉（此舉會令帳密走明文，僅限內網測試）。`GRANTFLOW_SMTP_PORT`/`_TIMEOUT` 必須是數字。
+
+**遠端模式設定錯誤會啟動即失敗**：`GRANTFLOW_HOST` 非 loopback（即遠端／容器部署）時，若要求 smtp 但 `GRANTFLOW_OUTBOUND` 未設、缺 host／from，或 `_PORT`／`_TIMEOUT` 無法解析，`create_app` 會直接拋出 `ValueError` 而不啟動——避免「以為已對外寄信」。本機模式則回落 file transport，並在啟動日誌逐行印出原因。
+
+outbox 目錄含申請人電郵與結果正文（明文 PII）：部署時請把 `GRANTFLOW_OUTBOX_DIR` 指到只有服務賬號可讀寫的位置，納入備份與保留政策，**不要**放在公開靜態目錄或版本庫內。多實例部署時，只在一個實例設 `GRANTFLOW_WORKER=1`，其餘設 `0`——同一列不會被同時寄出（領取為條件式更新），但多個 worker 只會加重 SQLite 寫鎖競爭，且崩潰回收要等 `GRANTFLOW_NOTICE_SEND_TIMEOUT`。投遞語義是「至少一次」：寄送途中崩潰或逾時回收後重試，收件人可能收到重複通知；退信（DSN）不會自動回流，須由操作員在佇列頁「登記退信」後再「重送」。
 
 ## 三、雲端範例
 
@@ -113,3 +139,6 @@ Origin 檢查會以 `X-Forwarded-Proto` 與 `X-Forwarded-Host` 還原對外地�
 - [ ] `/healthz` 與 `/readyz` 在平台可達，告警已接管異常狀態。
 - [ ] `output/security.log` 有輪替或集中收集機制。
 - [ ] 若服務對象固定，已設定 `GRANTFLOW_ALLOWED_CIDRS`。
+- [ ] 通知寄送方式已明確選定：維持 `GRANTFLOW_NOTICE_TRANSPORT=file`（乾跑）或設為 `smtp` 並同時設 `GRANTFLOW_OUTBOUND=1`、`GRANTFLOW_SMTP_HOST`、`GRANTFLOW_NOTICE_FROM` 與 SMTP 憑據，且已實測寄達。
+- [ ] `GRANTFLOW_OUTBOX_DIR`（file transport）權限只限服務賬號，已納入備份、保留與清理政策（檔案含申請人電郵與結果正文）。
+- [ ] 多實例部署只在一個實例設 `GRANTFLOW_WORKER=1`，其餘 `0`；`GRANTFLOW_NOTICE_MAX_ATTEMPTS` 與寄送逾時已按機構政策確認。

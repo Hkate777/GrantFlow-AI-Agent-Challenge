@@ -50,6 +50,8 @@
 | `storage.py` | SQLite 持久化 | 串行化寫入（`BEGIN IMMEDIATE`）、版本衝突、分頁查詢 |
 | `submission.py` | 安全收件 | 表單 JSON 校驗、附件數量/大小上限、`.eml` 解析、SHA-256 指紋冪等 |
 | `auth.py` | 帳號與身份 | scrypt 加鹽口令、HTTP Basic、工作階段 TTL、停用即撤銷全部工作階段 |
+| `notice.py` | 結果通知草稿與傳送端 | 收件人（申請人＋計劃副本）／主旨／正文／回執聲明、冪等鍵；transport 為 file／smtp／fake |
+| `delivery.py` | 通知持久佇列 | 兩張表、CAS 狀態守衛、退避與判死、`process_due` 單輪處理、背景 `DeliveryWorker` |
 | `llm.py` | LLM 抽象 | Protocol 接口；Mock/OpenAI 兼容/Anthropic/Gemini；`auto` 恆本地 |
 | `privacy.py` | 私隱去識別化 | 送模型前遮蔽 PII，隨機 salt 防跨請求關聯，輸出閘門 `ensure_safe_output` |
 | `guard.py` | 安全護欄 | 規則式提示注入偵測（只標記不執行）、隔離包裝 `wrap_untrusted`/`harden_prompt`、輸出審查 `review_output`、數字台賬 `build_ledger`/`check_ledger` 防幻覺 |
@@ -92,12 +94,18 @@ submit（表單/.eml/資料夾）→ 建立個案（含計劃快照 + 服務端�
   → amend（補件，清空舊評分）→ score（評分，校驗維度與人數下限）
   → resolve（記錄複議/人工覆核，綁定評估 basis）
   → sign（人工簽發，鎖定規則快照 + 生成正式結果通知）
+  → notice-preview（預覽通知草稿：收件人／主旨／正文；未簽發或收件人無效以 blockers 回報）
+  → notice_dispatch（確認派發：以冪等鍵寫入佇列，重複確認回既有記錄；未簽發一律 409）
+  → notifications／notification_attempts（佇列頁與個案分頁：狀態、重試、取消、登記退信）
+  → worker（process_due：回收逾時 sending → CAS 領取 → 傳送（file／smtp）→ 逐次嘗試留痕 → sent／retry_wait／dead）
   → track（資助台帳：里程碑/撥款/定期報告，攢款不得超核准額）
   → GET /api/cases/{id}/traceability（即時可追溯物料：依據卡/合級/確定性評分/評測）
   → GET /api/cases/{id}/receipt（收件回執：回執編號/渠道/服務端時刻/計劃時區/截止判定；可下載文字回執）
 ```
 
 收件回執在入庫時一次寫定：回執編號由「收件日期＋內容摘要」決定，同一份申請重送得到同一編號；截止判定一律以計劃時區（`Program.timezone`，IANA）換算的當地日期為準，不再沿用主機時區。回執查詢受個案級授權保護，升級前的舊個案由既有收件欄位推導並標示 legacy。
+
+**通知派發（P1-07/P1-08）**：簽發只生成通知正文，派發是另一次明確的人工確認（`GET /api/cases/{id}/notice-preview` 預覽草稿 → `POST /api/cases/{id}/notifications` 入列）。佇列落庫兩張表：`notifications`（收件人、主旨、正文、冪等鍵、狀態、嘗試次數、下次嘗試時間）與 `notification_attempts`（每次嘗試的 transport、結果與錯誤摘要）；狀態轉移全部是條件式 UPDATE，領取為 CAS，重送、取消與退信回報各有允許的前置狀態。**預設 transport 是 file（乾跑）**：只把 `.eml` 寫入 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄的 `outbox/`），完全不對外寄信，適合演示與本機驗收；要真正寄信須同時設 `GRANTFLOW_NOTICE_TRANSPORT=smtp`、`GRANTFLOW_OUTBOUND=1`、`GRANTFLOW_SMTP_HOST` 與 `GRANTFLOW_NOTICE_FROM`，遠端模式設定不全時啟動即失敗，本機模式回落 file 並在啟動日誌說明原因。背景 worker（`delivery.DeliveryWorker`，`GRANTFLOW_WORKER` 預設開、`GRANTFLOW_WORKER_INTERVAL` 預設 2 秒）每輪先回收卡在 `sending` 逾時的通知（算一次嘗試），再逐列領取寄送；寄送呼叫刻意落在資料庫交易之外，避免長時間持鎖。投遞語義是「至少一次」，非恰好一次。
 
 每次操作都做版本號檢查（`revision`），過期操作被拒絕；`_evaluate` 對已簽發個案直接回傳簽發時的 assessment 與 findings，保證歷史結果不隨規則更新而漂移。
 
