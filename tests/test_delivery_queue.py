@@ -144,6 +144,33 @@ def test_requeue_resets_attempts_and_error(tmp_path):
         assert delivery.requeue_notification(connection, row["id"], "2099-01-03T00:00:00+00:00") is False
 
 
+def test_requeue_recovers_a_bounced_notification(tmp_path):
+    """退信可復原：人工登記的退信必須能重排（更正收件人後重寄），計數與錯誤一併重設。"""
+    store = _store(tmp_path)
+    row = _insert(store, "bounced")
+    with store.transaction(write=True) as connection:
+        assert delivery.claim_notification(connection, row["id"], "2099-01-01T00:00:00+00:00") is True
+        assert delivery.mark_sent(connection, row["id"], sent_at="t", attempts=2) is True
+        assert delivery.mark_bounced(connection, row["id"], note="收件人不存在") is True
+        assert delivery.requeue_notification(
+            connection, row["id"], "2099-01-04T00:00:00+00:00") is True
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "queued" and saved["attempts"] == 0
+        assert saved["last_error"] is None
+        assert saved["next_attempt_at"] == "2099-01-04T00:00:00+00:00"
+
+
+def test_requeue_still_refuses_a_sent_notification(tmp_path):
+    """已寄出仍不可重排：重寄會令收件人重複收信（退信才是可復原的終態）。"""
+    store = _store(tmp_path)
+    row = _insert(store, "sent")
+    with store.transaction(write=True) as connection:
+        assert delivery.claim_notification(connection, row["id"], "2099-01-01T00:00:00+00:00") is True
+        assert delivery.mark_sent(connection, row["id"], sent_at="t", attempts=1) is True
+        assert delivery.requeue_notification(
+            connection, row["id"], "2099-01-04T00:00:00+00:00") is False
+
+
 def test_schema_and_insert_roll_back_with_caller(tmp_path):
     """建表與寫入必須加入呼叫端的交易：區塊內失敗時不得留下任何通知。"""
     store = _store(tmp_path)

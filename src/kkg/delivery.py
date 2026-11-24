@@ -58,6 +58,10 @@ COLUMNS = ("id", "case_id", "decision_at", "rule_version", "state", "recipients_
 OUTCOMES = ("sent", "retryable", "permanent")
 
 
+class MissingNotification(LookupError):
+    """找不到通知記錄：與輸入驗證錯誤（ValueError）分開，API 層可據此回 404。"""
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -225,14 +229,15 @@ def mark_bounced(connection, notification_id: str, *, note: str) -> bool:
 
 
 def requeue_notification(connection, notification_id: str, now: str) -> bool:
-    """人工重新排入佇列（僅 dead／cancelled）：重設計數與錯誤，歷史留在嘗試表。
+    """人工重新排入佇列（僅 dead／cancelled／bounced）：重設計數與錯誤，歷史留在嘗試表。
 
-    attempts 歸零讓重排後的重試上限重新計算；已發生的嘗試紀錄仍完整保存在
-    notification_attempts，可稽核原寄送過程。
+    bounced 也可重排：人工登記的退信必須可復原（更正收件人後重寄），否則該通知
+    就永遠卡在退信狀態。attempts 歸零讓重排後的重試上限重新計算；已發生的嘗試
+    紀錄仍完整保存在 notification_attempts，可稽核原寄送過程。
     """
     cursor = connection.execute(
         "UPDATE notifications SET state='queued', attempts=0, last_error=NULL, "
-        "next_attempt_at=?, updated_at=? WHERE id=? AND state IN ('dead','cancelled')",
+        "next_attempt_at=?, updated_at=? WHERE id=? AND state IN ('dead','cancelled','bounced')",
         (now, now, notification_id))
     return cursor.rowcount == 1
 

@@ -106,6 +106,8 @@ def test_workspace_preview_and_dispatch(tmp_path):
     assert second["notification"]["id"] == first["notification"]["id"]
     detail = client.get(f"/api/cases/{signed['id']}").json()
     assert detail["revision"] == signed["revision"]      # 派發不遞增業務版本
+    # 冪等重派不得重複稽核：兩次 notice_dispatch 只留一筆 notice_queued。
+    assert [row["action"] for row in detail["audit"]].count("notice_queued") == 1
 
 
 def test_notice_preview_uses_program_notice_config(tmp_path):
@@ -123,6 +125,20 @@ def test_notice_preview_uses_program_notice_config(tmp_path):
     assert "香港" in preview["draft"]["subject"]   # 主旨用計劃名稱，不是 program_id
 
 
+def test_notice_unknown_id_raises_missing_notification(tmp_path):
+    """未知通知編號屬「找不到」而非輸入錯誤：API 層（Task 6）據此回 404。"""
+    assert issubclass(delivery.MissingNotification, LookupError)
+    workspace = _client(tmp_path / "cases.sqlite3").app.state.workspace
+    with pytest.raises(delivery.MissingNotification):
+        workspace.notice_detail("not-a-notification")
+    with pytest.raises(delivery.MissingNotification):
+        workspace.notice_retry("not-a-notification", "經辦")
+    with pytest.raises(delivery.MissingNotification):
+        workspace.notice_cancel("not-a-notification", "經辦", "原因")
+    with pytest.raises(delivery.MissingNotification):
+        workspace.notice_bounce("not-a-notification", "經辦", "備註")
+
+
 def test_notice_queue_states_and_audit(tmp_path):
     client = _client(tmp_path / "cases.sqlite3")
     signed = _sign_case(client)
@@ -135,7 +151,9 @@ def test_notice_queue_states_and_audit(tmp_path):
         (1, notice_id, "queued")
     assert workspace.notices(states=["sent"])["total"] == 0
     assert workspace.notices(states=["queued"])["total"] == 1
-    assert workspace.notice_detail(notice_id)["attempts"] == []
+    fresh = workspace.notice_detail(notice_id)
+    assert (fresh["attempts"], fresh["attempt_rows"]) == (0, [])   # attempts 是次數，不是清單
+    assert isinstance(fresh["attempts"], int)
     assert workspace.pending_notices()["total"] == 0      # 已有有效通知，不在待派發清單
 
     cancelled = workspace.notice_cancel(notice_id, "經辦", "重複派發")
@@ -153,29 +171,57 @@ def test_notice_queue_states_and_audit(tmp_path):
 
     with pytest.raises(WorkspaceConflict):
         workspace.notice_bounce(notice_id, "經辦", "信箱不存在")
-    # 佇列走到「已寄出／死信」才可登記退信；此處直接以 delivery 的狀態守衛模擬。
+
+    # 已寄出 → 退信：嘗試紀錄留痕，退信後仍算「有效通知」不落回待派發清單。
     with workspace.store.transaction(write=True) as connection:
         assert delivery.claim_notification(connection, notice_id, "2026-11-24T00:00:00+00:00")
         delivery.record_attempt(connection, notice_id, attempt_no=1, transport="fake",
                                 started_at="2026-11-24T00:00:00+00:00",
                                 finished_at="2026-11-24T00:00:01+00:00",
-                                outcome="permanent", detail="信箱不存在")
-        assert delivery.mark_dead(connection, notice_id, attempts=1, error="信箱不存在")
-    bounced = workspace.notice_bounce(notice_id, "經辦", "信箱不存在")
-    assert bounced["state"] == "bounced" and bounced["last_error"] == "信箱不存在"
+                                outcome="sent", detail="fake:sent")
+        assert delivery.mark_sent(connection, notice_id, sent_at="2026-11-24T00:00:01+00:00",
+                                  attempts=1)
+    bounced = workspace.notice_bounce(notice_id, "經辦", "收件人不存在")
+    assert bounced["state"] == "bounced" and bounced["last_error"] == "收件人不存在"
+    assert workspace.pending_notices()["total"] == 0
+    sent_detail = workspace.notice_detail(notice_id)
+    assert sent_detail["attempts"] == 1
+    assert [(row["transport"], row["outcome"]) for row in sent_detail["attempt_rows"]] == \
+        [("fake", "sent")]
+
+    # 退信可復原（更正收件人後重寄）：bounced → queued，計數與錯誤一併重設。
+    recovered = workspace.notice_retry(notice_id, "經辦")
+    assert (recovered["state"], recovered["attempts"], recovered["last_error"]) == \
+        ("queued", 0, None)
     with pytest.raises(WorkspaceConflict):
         workspace.notice_bounce(notice_id, "經辦", "重複登記退信")
 
-    detail_row = workspace.notice_detail(notice_id)
-    assert [(row["transport"], row["outcome"], row["detail"]) for row in detail_row["attempts"]] \
-        == [("fake", "permanent", "信箱不存在")]
-    assert set(detail_row["attempts"][0]) == {"id", "notification_id", "attempt_no", "transport",
-                                              "started_at", "finished_at", "outcome", "detail",
-                                              "remote_ref"}
+    # 死信 → 退信：第二條路徑，嘗試紀錄依 attempt_no 排序累積。
+    with workspace.store.transaction(write=True) as connection:
+        assert delivery.claim_notification(connection, notice_id, "2026-11-24T00:00:02+00:00")
+        delivery.record_attempt(connection, notice_id, attempt_no=1, transport="fake",
+                                started_at="2026-11-24T00:00:02+00:00",
+                                finished_at="2026-11-24T00:00:03+00:00",
+                                outcome="permanent", detail="信箱不存在")
+        assert delivery.mark_dead(connection, notice_id, attempts=1, error="信箱不存在")
+    dead_bounced = workspace.notice_bounce(notice_id, "經辦", "信箱不存在")
+    assert dead_bounced["state"] == "bounced" and dead_bounced["last_error"] == "信箱不存在"
+    with pytest.raises(WorkspaceConflict):
+        workspace.notice_bounce(notice_id, "經辦", "重複登記退信")
+    final = workspace.notice_detail(notice_id)
+    assert final["attempts"] == 1                       # 資料表計數欄，非清單長度
+    # 兩次嘗試的 attempt_no 都是 1（重送會重設計數），故以排序後比對，不依賴列序。
+    assert sorted((row["outcome"], row["detail"]) for row in final["attempt_rows"]) == \
+        [("permanent", "信箱不存在"), ("sent", "fake:sent")]
+    assert set(final["attempt_rows"][0]) == {"id", "notification_id", "attempt_no", "transport",
+                                             "started_at", "finished_at", "outcome", "detail",
+                                             "remote_ref"}
 
     workspace.append_audit(signed["id"], "notice_note", "經辦", "人工備註")
     detail = client.get(f"/api/cases/{signed['id']}").json()
     actions = [row["action"] for row in detail["audit"]]
     assert detail["revision"] == signed["revision"]       # 佇列操作與稽核都不遞增版本
     assert actions[-1] == "notice_note"
-    assert {"notice_queued", "notice_cancelled", "notice_bounced"} <= set(actions)
+    # notice_queued：首次派發、取消後重送、退信後重送各一次。
+    assert (actions.count("notice_queued"), actions.count("notice_cancelled"),
+            actions.count("notice_bounced")) == (3, 1, 2)

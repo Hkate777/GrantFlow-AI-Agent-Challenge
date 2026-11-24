@@ -464,30 +464,30 @@ class Workspace:
         return {"items": items[offset:offset + limit], "total": len(items)}
 
     def notice_detail(self, notification_id: str) -> dict:
-        """單一通知含嘗試記錄（寄送結果、傳送憑證與退信說明都在同一處）。"""
+        """單一通知含嘗試記錄：`attempts` 是寄送次數（資料表欄位），逐次結果在 `attempt_rows`。"""
         with self.store.transaction() as connection:
             row = delivery.get_notification(connection, notification_id)
             if row is None:
-                raise ValueError("找不到通知記錄。")
-            attempts = [dict(zip(("id", "notification_id", "attempt_no", "transport",
-                                  "started_at", "finished_at", "outcome", "detail",
-                                  "remote_ref"), values))
-                        for values in connection.execute(
-                            "SELECT id, notification_id, attempt_no, transport, started_at, "
-                            "finished_at, outcome, detail, remote_ref FROM notification_attempts "
-                            "WHERE notification_id=? ORDER BY attempt_no", (notification_id,))]
-        return {**row, "attempts": attempts}
+                raise delivery.MissingNotification("找不到通知記錄。")
+            attempt_rows = [dict(zip(("id", "notification_id", "attempt_no", "transport",
+                                     "started_at", "finished_at", "outcome", "detail",
+                                     "remote_ref"), values))
+                            for values in connection.execute(
+                                "SELECT id, notification_id, attempt_no, transport, started_at, "
+                                "finished_at, outcome, detail, remote_ref FROM notification_attempts "
+                                "WHERE notification_id=? ORDER BY attempt_no", (notification_id,))]
+        return {**row, "attempt_rows": attempt_rows}
 
     def notice_retry(self, notification_id: str, actor: str) -> dict:
-        """人工重送：只有死信或已取消的通知可重排，重設計數與錯誤摘要。"""
+        """人工重送：死信、已取消或已登記退信的通知可重排（重設計數與錯誤摘要）。"""
         actor = _actor(actor)
         with self.store.transaction(write=True) as connection:
             row = delivery.get_notification(connection, notification_id)
             if row is None:
-                raise ValueError("找不到通知記錄。")
+                raise delivery.MissingNotification("找不到通知記錄。")
             # 狀態守衛由 delivery 的 CAS 承擔：失敗即代表狀態已被改動。
             if not delivery.requeue_notification(connection, notification_id, _now()):
-                raise WorkspaceConflict("只有死信或已取消的通知可以重送。")
+                raise WorkspaceConflict("只有死信、已取消或退信的通知可以重送。")
             case = self.store.get(connection, row["case_id"])
             _event(case, "notice_queued", actor, f"通知重送（{notification_id}）。")
             self.store.update(connection, case)
@@ -499,7 +499,7 @@ class Workspace:
         with self.store.transaction(write=True) as connection:
             row = delivery.get_notification(connection, notification_id)
             if row is None:
-                raise ValueError("找不到通知記錄。")
+                raise delivery.MissingNotification("找不到通知記錄。")
             if row["state"] not in {"queued", "retry_wait"}:
                 raise WorkspaceConflict("只有未發送的通知可以取消。")
             if not delivery.mark_cancelled(connection, notification_id, reason=reason):
@@ -510,12 +510,12 @@ class Workspace:
             return delivery.get_notification(connection, notification_id)
 
     def notice_bounce(self, notification_id: str, actor: str, note: str) -> dict:
-        """登記退信：只有已寄出或判死的通知可轉，交由人工決定是否重送。"""
+        """登記退信：只有已寄出或判死的通知可轉；退信後仍可人工重送（見 notice_retry）。"""
         actor, note = _actor(actor), _reason(note)
         with self.store.transaction(write=True) as connection:
             row = delivery.get_notification(connection, notification_id)
             if row is None:
-                raise ValueError("找不到通知記錄。")
+                raise delivery.MissingNotification("找不到通知記錄。")
             if row["state"] not in {"sent", "dead"}:
                 raise WorkspaceConflict("只有已寄出或死信的通知可以登記退信。")
             if not delivery.mark_bounced(connection, notification_id, note=note):
