@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import sys
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,9 +28,11 @@ sys.path.insert(0, str(BASE / "src"))
 
 from kkg import __version__
 from kkg.auth import AccountDisabled, AuthError, AuthStore, Forbidden, Identity
+from kkg.delivery import DeliveryWorker, MissingNotification
 from kkg.guard import review_output, scan_prompt_injection
 from kkg.llm import MockLLM, get_llm
 from kkg.models import Finding, FindingType, Milestone, ReviewScore, Severity, identity_key
+from kkg.notice import select_transport
 from kkg.output_gate import gate_bundle, gate_directory, gate_text
 from kkg.pipeline import Pipeline, load_applications
 from kkg.privacy import scan_sensitive
@@ -109,6 +112,18 @@ class LoginInput(Input):
 class DisableInput(Input):
     username: str = Field(max_length=120)
     restore: bool = False
+
+
+class BatchNoticeInput(Input):
+    """批次預覽／派發的個案清單：上限 50 筆，避免單次請求無限膨脹。"""
+
+    case_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class NoticeReasonInput(Input):
+    """取消與退信都要填原因：稽核與事後追查靠這一欄。"""
+
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class MilestoneRow(Input):
@@ -233,6 +248,8 @@ ROLE_RESOLVE = ("operator",)
 ROLE_ASSIGN = ("operator",)   # P1-04：評審指派（經辦）
 ROLE_SIGN = ("approver",)
 ROLE_PROJECT = ("finance",)
+# 通知含申請人聯絡方式與結果內容：評委與財務一律不可見（admin 由 _require_role 放行）。
+ROLE_NOTICE = ("operator", "approver")
 
 RECEIPT_NOTE = ("本回執只確認系統已收到申請，不代表受理、通過或資助承諾；正式結果由授權人簽發。"
                 "截止判定按下載時的計劃設定計算；收件時刻與時區以本回執所示為準。")
@@ -271,8 +288,21 @@ def _require_case_access(detail: dict, identity: Identity) -> None:
         raise Forbidden("此個案未指派給你，或你已申報迴避，無法查閱。")
 
 
+def _notice_audit_callback(workspace: Workspace):
+    """背景 worker 的寄送結果回寫個案審計：actor 固定「系統（通知）」並附通知編號。
+
+    只寫審計、不遞增業務版本；回呼本身的例外由 delivery 的 `_emit` 吞掉，單一通知
+    的稽核失敗不會拖累同輪其他通知。抽成模組層函式而非內嵌 lambda，是為了讓回呼
+    契約（actor 與 detail 格式）可被直接測試。
+    """
+    def record(case_id: str, action: str, detail: str, notice_id: str) -> None:
+        workspace.append_audit(case_id, action, "系統（通知）", f"{detail}（{notice_id}）")
+    return record
+
+
 def create_app(database: str | Path | None = None, configs: Path | None = None,
-               runtime: RuntimeConfig | None = None) -> FastAPI:
+               runtime: RuntimeConfig | None = None,
+               start_worker: bool | None = None) -> FastAPI:
     database = database or os.environ.get("GRANTFLOW_DB") or BASE / "output/grantflow.sqlite3"
     runtime = runtime or RuntimeConfig.from_env()
     auth_store = AuthStore(Path(database).parent / "auth.sqlite3")
@@ -286,8 +316,45 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         print(f"[auth] 初始管理員：admin / {created['admin']}（請立即記錄並更換口令）")
         if "demo" in created:
             print("[auth] 本機演示賬號已建立（口令 demo）；遠端部署會自動停用。")
+    notices_dir = (configs or BASE / "configs") / "notices"
     workspace = Workspace(CaseStore(database), _programs(configs or BASE / "configs"),
-                          notices=(configs or BASE / "configs") / "notices")
+                          notices=notices_dir)
+
+    # 通知傳送端只解析一次：lifespan 的 worker 與端點共用同一實例。
+    outbox_dir = Path(os.environ.get("GRANTFLOW_OUTBOX_DIR")
+                      or (Path(database).parent / "outbox"))
+    transport, transport_notes = select_transport(
+        dict(os.environ), remote_access=runtime.remote_access, outbox_dir=outbox_dir)
+    # 回落或停用的原因不再默默丟棄：啟動時逐行提示，避免「以為已寄出」。
+    for note in transport_notes:
+        print(f"[notice] {note}")
+    # start_worker 明確傳參優先（E2E 與測試靠它），否則讀環境變數，未設視為啟用。
+    worker_enabled = ((os.environ.get("GRANTFLOW_WORKER", "1") != "0")
+                      if start_worker is None else start_worker)
+    # 間隔下限 0.1 秒：0 或負數會讓 worker 退化成緊密輪詢、反覆打資料庫。
+    worker_interval = max(0.1, float(os.environ.get("GRANTFLOW_WORKER_INTERVAL") or 2.0))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        """啟動背景派發 worker、關閉時停止；停用時不建立也不掛 state。"""
+        worker = None
+        if worker_enabled:
+            worker = DeliveryWorker(
+                database, transport, interval=worker_interval,
+                # 寄送結果回寫個案審計（不遞增業務版本）。
+                on_event=_notice_audit_callback(workspace),
+                from_address=os.environ.get("GRANTFLOW_NOTICE_FROM", ""),
+                max_attempts=int(os.environ.get("GRANTFLOW_NOTICE_MAX_ATTEMPTS") or 5),
+                backoff_base=int(os.environ.get("GRANTFLOW_NOTICE_BACKOFF_BASE") or 30),
+                backoff_cap=int(os.environ.get("GRANTFLOW_NOTICE_BACKOFF_CAP") or 3600),
+                send_timeout=int(os.environ.get("GRANTFLOW_NOTICE_SEND_TIMEOUT") or 120))
+            worker.start()
+            _app.state.delivery_worker = worker
+        try:
+            yield
+        finally:
+            if worker is not None:
+                worker.stop()
 
     def _reviewer_account(reviewer_id: str) -> dict:
         """P1-04：指派前對 auth 校驗——賬號須存在、為 reviewer 角色且啓用中。"""
@@ -298,6 +365,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         return found[0]
 
     api = FastAPI(title="GrantFlow", version=__version__, docs_url=None, redoc_url=None,
+                  lifespan=lifespan,
                   dependencies=[Depends(_auth_guard)])
     api.add_middleware(TrustedHostMiddleware, allowed_hosts=list(runtime.allowed_hosts))
     api.state.auth = auth_store  # P0-06：guard 與 auth 端點共用身份存儲
@@ -371,6 +439,11 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
 
     @api.exception_handler(MissingCase)
     async def case_missing(_request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @api.exception_handler(MissingNotification)
+    async def notification_missing(_request, exc):
+        # 未知通知編號是「找不到」而非輸入錯誤：不可落到 ValueError 的 422。
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
     @api.exception_handler(Forbidden)
@@ -643,6 +716,108 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
             return PlainTextResponse("\n".join(lines), headers={
                 "Content-Disposition": f'attachment; filename="{intake["receipt_id"]}.txt"'})
         return payload
+
+    # ---------- P1-07／P1-08：通知派發端點（規格 §8） ----------
+    # 預覽一律回 200 並帶 blockers（畫面要能解釋「為何現在不能寄」）；只有派發在
+    # blockers 非空時以 WorkspaceConflict 回 409。狀態守衛由 workspace 決定，端點
+    # 只轉述，不在這裡重新推導——同一套規則不可有第二份實作。
+    @api.get("/api/notifications")
+    def notifications(state: str | None = None, program_id: str | None = None,
+                      limit: int = 50, offset: int = 0,
+                      identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """通知佇列：狀態、計劃與分頁篩選（只讀）。"""
+        states = [state] if state else None
+        limit, offset = max(0, min(limit, 500)), max(0, offset)
+        if not program_id:
+            return workspace.notices(states=states, limit=limit, offset=offset)
+        # 通知列本身不帶計劃別：先以個案清單投影出計劃歸屬再篩選，分頁自行處理
+        # （單一工作台的佇列量級足夠）。篩選參數不可靜默忽略。
+        case_ids = {row["id"] for row in workspace.list()["items"]
+                    if row.get("program_id") == program_id}
+        rows = [row for row in workspace.notices(states=states)["items"]
+                if row["case_id"] in case_ids]
+        return {"items": rows[offset:offset + limit], "total": len(rows),
+                "limit": limit, "offset": offset}
+
+    @api.get("/api/notifications/pending")
+    def pending_notifications(limit: int = 200, offset: int = 0,
+                              identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """已簽發但沒有有效通知的個案（派生清單，不落庫）。"""
+        # 分頁上鎖：負數在 SQL 是「無上限」，等於一次拉出整個佇列。
+        return workspace.pending_notices(limit=max(0, min(limit, 500)), offset=max(0, offset))
+
+    @api.get("/api/cases/{case_id}/notice-preview")
+    def notice_preview(case_id: str,
+                       identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """預覽通知草稿（收件人、主旨、正文）與阻斷原因。"""
+        return workspace.notice_preview(case_id)
+
+    @api.post("/api/cases/{case_id}/notifications", status_code=201)
+    def notice_dispatch(case_id: str,
+                        identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """確認派發（冪等）：新建回 201、已存在回 200；未簽發或收件人無效回 409。"""
+        result = workspace.notice_dispatch(case_id, identity.display_name)
+        return JSONResponse(result, status_code=201 if result["created"] else 200)
+
+    @api.post("/api/notifications/preview")
+    def notice_preview_batch(data: BatchNoticeInput,
+                             identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """批次預覽：逐案回報 ok／blocked，單案失敗不影響其他案。"""
+        results = []
+        for case_id in data.case_ids:
+            try:
+                results.append({"case_id": case_id, "status": "ok",
+                                **workspace.notice_preview(case_id)})
+            except (WorkspaceConflict, ValueError, MissingCase) as exc:
+                results.append({"case_id": case_id, "status": "blocked",
+                                "blockers": [str(exc)]})
+        return {"results": results}
+
+    @api.post("/api/notifications/dispatch")
+    def notice_dispatch_batch(data: BatchNoticeInput,
+                              identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """批次確認：逐案回報 created／duplicate／blocked。"""
+        results = []
+        for case_id in data.case_ids:
+            try:
+                outcome = workspace.notice_dispatch(case_id, identity.display_name)
+                results.append({"case_id": case_id,
+                                "status": "created" if outcome["created"] else "duplicate",
+                                "notification": outcome["notification"]})
+            except (WorkspaceConflict, ValueError, MissingCase) as exc:
+                results.append({"case_id": case_id, "status": "blocked",
+                                "blockers": [str(exc)]})
+        return {"results": results}
+
+    @api.get("/api/notifications/{notification_id}")
+    def notification_detail(notification_id: str,
+                            identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """單一通知詳情：attempts 是次數，逐次結果在 attempt_rows。"""
+        return workspace.notice_detail(notification_id)
+
+    @api.post("/api/notifications/{notification_id}/retry")
+    def notification_retry(notification_id: str,
+                           identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """人工重送：死信、已取消或已退信的通知可重排。"""
+        return workspace.notice_retry(notification_id, identity.display_name)
+
+    @api.post("/api/notifications/{notification_id}/cancel")
+    def notification_cancel(notification_id: str, data: NoticeReasonInput,
+                            identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """取消尚未寄出的通知（須附原因，寫入稽核）。"""
+        return workspace.notice_cancel(notification_id, identity.display_name, data.reason)
+
+    @api.post("/api/notifications/{notification_id}/bounce")
+    def notification_bounce(notification_id: str, data: NoticeReasonInput,
+                            identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """人工登記退信（已寄出或死信者，須附備註）。"""
+        return workspace.notice_bounce(notification_id, identity.display_name, data.reason)
+
+    @api.get("/api/cases/{case_id}/notifications")
+    def case_notifications(case_id: str,
+                           identity: Identity = Depends(_require_role(*ROLE_NOTICE))):
+        """逐案通知記錄（個案詳情頁的通知分頁）。"""
+        return workspace.notices(case_id=case_id)
 
     # Keep the existing read-only demo API available to earlier integrations.
     regions = Region.load_all(BASE / "configs" / "regions")

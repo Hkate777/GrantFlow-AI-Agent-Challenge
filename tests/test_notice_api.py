@@ -1,17 +1,20 @@
-"""P1-07/P1-08 通知 Workspace 層測試：預覽、派發、佇列、重送、取消與退信。
+"""P1-07/P1-08 通知 Workspace 與 API 層測試：預覽、派發、佇列、重送、取消與退信。
 
-本檔目前只放 Workspace 層案例（Task 5）；HTTP 端點、角色矩陣與 lifespan worker
-的測試由 Task 6 追加，屆時 ``_client`` 會一併改用 ``start_worker=False``。
+上半部是 Workspace 層案例（Task 5）；下半部是 HTTP 端點、角色矩陣與 lifespan
+worker 的案例（Task 6）。單元測試一律不啟背景 worker：``_client`` 明確傳
+``start_worker=False``，conftest 亦預設 ``GRANTFLOW_WORKER=0``。
 """
 import base64
 import json
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app
+from conftest import make_admin
 from kkg import delivery
 from kkg.workspace import WorkspaceConflict
 
@@ -24,8 +27,9 @@ def _headers(user, password="demo"):
 
 
 def _client(path, configs=None):
-    # Task 6 才加入 create_app(start_worker=...)：本任務維持既有簽名，不預先傳參。
-    client = TestClient(app.create_app(path, configs=configs), client=("127.0.0.1", 41000))
+    # 單元測試絕不起背景 worker：明確覆寫環境設定（conftest 亦設 GRANTFLOW_WORKER=0）。
+    client = TestClient(app.create_app(path, configs=configs, start_worker=False),
+                        client=("127.0.0.1", 41000))
     client.headers.update(_headers("demo"))
     return client
 
@@ -45,8 +49,8 @@ def _files():
             ("files", ("cv.txt", b"Lead bio.", "text/plain"))]
 
 
-def _sign_case(client):
-    case = client.post("/api/cases", data={"metadata": json.dumps(_metadata())},
+def _sign_case(client, app_id="NOTICE-1", email="applicant@example.test"):
+    case = client.post("/api/cases", data={"metadata": json.dumps(_metadata(app_id, email))},
                        files=_files()).json()
     for reviewer in ("reviewer_demo", "reviewer2_demo"):
         detail = client.get(f"/api/cases/{case['id']}").json()
@@ -225,3 +229,178 @@ def test_notice_queue_states_and_audit(tmp_path):
     # notice_queued：首次派發、取消後重送、退信後重送各一次。
     assert (actions.count("notice_queued"), actions.count("notice_cancelled"),
             actions.count("notice_bounced")) == (3, 1, 2)
+
+
+# ---------- Task 6：HTTP 端點、角色矩陣與 lifespan worker ----------
+
+def test_notice_api_permission_matrix(tmp_path):
+    """通知端點的角色矩陣：匿名 401，評委／財務 403，經辦／主管／admin 可讀。"""
+    path = tmp_path / "cases.sqlite3"
+    client = _client(path)
+    # 電郵與下一案的預設值不同：同電郵會被批次查重判為疑似重複，令簽發變成 409。
+    case = client.post("/api/cases",
+                       data={"metadata": json.dumps(_metadata("N-PERM", "perm@example.test"))},
+                       files=_files()).json()
+    unsigned = client.get(f"/api/cases/{case['id']}/notice-preview")
+    assert unsigned.status_code == 200 and unsigned.json()["blockers"]
+    signed = _sign_case(client)
+    signed_preview = client.get(f"/api/cases/{signed['id']}/notice-preview")
+    assert signed_preview.status_code == 200 and signed_preview.json()["blockers"] == []
+
+    # 匿名：另開 app 實例，避免失敗次數累積觸發地址封鎖（門檻 10 次）。
+    anonymous = _client(path)
+    anonymous.headers.pop("Authorization")
+    assert anonymous.get(f"/api/cases/{signed['id']}/notice-preview").status_code == 401
+    assert anonymous.get("/api/notifications").status_code == 401
+    assert anonymous.post("/api/notifications/dispatch",
+                          json={"case_ids": [signed["id"]]}).status_code == 401
+
+    for role, expected in (("reviewer_demo", 403), ("finance_demo", 403),
+                           ("approver_demo", 200), ("demo", 200)):
+        preview = client.get(f"/api/cases/{signed['id']}/notice-preview",
+                             headers=_headers(role))
+        assert preview.status_code == expected, (role, preview.text)
+        assert client.get("/api/notifications", headers=_headers(role)).status_code == expected
+        assert client.get("/api/notifications/pending",
+                          headers=_headers(role)).status_code == expected
+    # admin 一律放行（_require_role 內建）
+    assert client.get(f"/api/cases/{signed['id']}/notice-preview",
+                      headers=make_admin(client)).status_code == 200
+    # 寫入端點同樣受角色閘限制：評委／財務不得派發。
+    for role in ("reviewer_demo", "finance_demo"):
+        assert client.post(f"/api/cases/{signed['id']}/notifications",
+                           headers=_headers(role)).status_code == 403
+
+
+def test_notice_dispatch_duplicate_and_batch(tmp_path):
+    client = _client(tmp_path / "cases.sqlite3")
+    draft = client.post("/api/cases",
+                        data={"metadata": json.dumps(_metadata("N-DRAFT", "draft@example.test"))},
+                        files=_files()).json()
+    # 未簽發不可派發（409）；預覽則仍回 200 並列出阻斷原因。
+    blocked = client.post(f"/api/cases/{draft['id']}/notifications")
+    assert blocked.status_code == 409, blocked.text
+    signed = _sign_case(client, "N-BATCH", "batch@example.test")
+    first = client.post(f"/api/cases/{signed['id']}/notifications")
+    assert first.status_code == 201 and first.json()["created"] is True
+    again = client.post(f"/api/cases/{signed['id']}/notifications")
+    assert again.status_code == 200 and again.json()["created"] is False
+    assert again.json()["notification"]["id"] == first.json()["notification"]["id"]
+
+    preview = client.post("/api/notifications/preview", json={
+        "case_ids": [signed["id"], draft["id"], "missing-case"]})
+    assert preview.status_code == 200
+    preview_rows = preview.json()["results"]
+    # 預覽的 status 只表示「這案預覽得出來」：阻斷原因一律放 blockers（未簽發也回
+    # 200），只有派發才用 created／duplicate／blocked 表達取捨結果。
+    assert [row["status"] for row in preview_rows] == ["ok", "ok", "blocked"]
+    assert preview_rows[0]["blockers"] == [] and preview_rows[0]["draft"]["subject"]
+    assert preview_rows[1]["blockers"]
+    assert preview_rows[2]["blockers"]
+
+    batch = client.post("/api/notifications/dispatch", json={
+        "case_ids": [signed["id"], draft["id"], "missing-case"]})
+    assert batch.status_code == 200
+    rows = batch.json()["results"]
+    assert [row["status"] for row in rows] == ["duplicate", "blocked", "blocked"]
+    assert rows[0]["notification"]["id"] == first.json()["notification"]["id"]
+    assert all(row["blockers"] for row in rows[1:])
+
+    # 批次派發也要能回報 created：另一個已簽發且尚未派發的個案。
+    fresh = _sign_case(client, "N-FRESH", "fresh@example.test")
+    created = client.post("/api/notifications/dispatch", json={"case_ids": [fresh["id"]]})
+    assert created.status_code == 200
+    assert [row["status"] for row in created.json()["results"]] == ["created"]
+    # 輸入驗證：空清單與超長批次在進端點前擋下（422）。
+    assert client.post("/api/notifications/dispatch",
+                       json={"case_ids": []}).status_code == 422
+    assert client.post("/api/notifications/dispatch",
+                       json={"case_ids": ["x"] * 51}).status_code == 422
+
+
+def test_notice_api_queue_filters_and_state_guards(tmp_path):
+    client = _client(tmp_path / "cases.sqlite3")
+    signed = _sign_case(client)
+    notice_id = client.post(f"/api/cases/{signed['id']}/notifications").json()["notification"]["id"]
+
+    listed = client.get(f"/api/cases/{signed['id']}/notifications").json()
+    assert (listed["total"], listed["items"][0]["id"]) == (1, notice_id)
+    assert client.get("/api/notifications?state=queued").json()["total"] == 1
+    assert client.get("/api/notifications?state=sent").json()["total"] == 0
+    assert client.get("/api/notifications?limit=1").json()["items"][0]["id"] == notice_id
+    # 計劃篩選：通知列本身不帶計劃別，須以個案投影比對，不可靜默忽略。
+    assert client.get("/api/notifications?program_id=HK-ACC-2027").json()["total"] == 1
+    assert client.get("/api/notifications?program_id=HK-CAMPUS-2027").json()["total"] == 0
+
+    detail = client.get(f"/api/notifications/{notice_id}").json()
+    assert (detail["state"], detail["attempts"], detail["attempt_rows"]) == ("queued", 0, [])
+
+    cancelled = client.post(f"/api/notifications/{notice_id}/cancel", json={"reason": "重複派發"})
+    assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
+    assert client.get("/api/notifications/pending").json()["total"] == 1
+    # 狀態守衛由 workspace 決定，端點只轉述：重複取消與未寄出退信都回 409。
+    assert client.post(f"/api/notifications/{notice_id}/cancel",
+                       json={"reason": "再取消一次"}).status_code == 409
+    assert client.post(f"/api/notifications/{notice_id}/bounce",
+                       json={"reason": "未寄出"}).status_code == 409
+    requeued = client.post(f"/api/notifications/{notice_id}/retry")
+    assert requeued.status_code == 200 and requeued.json()["state"] == "queued"
+    assert client.get("/api/notifications/pending").json()["total"] == 0
+    assert client.post(f"/api/notifications/{notice_id}/retry").status_code == 409
+
+
+def test_notice_api_unknown_ids_are_404(tmp_path):
+    client = _client(tmp_path / "cases.sqlite3")
+    # 未知通知編號屬「找不到」而非輸入錯誤（MissingNotification 不是 ValueError）。
+    assert client.get("/api/notifications/not-a-notification").status_code == 404
+    for action in ("retry", "cancel", "bounce"):
+        body = None if action == "retry" else {"reason": "原因"}
+        response = client.post(f"/api/notifications/not-a-notification/{action}", json=body)
+        assert response.status_code == 404, (action, response.text)
+    # 輸入驗證仍是 422：缺原因、缺 case_ids。
+    assert client.post("/api/notifications/not-a-notification/cancel",
+                       json={"reason": ""}).status_code == 422
+    assert client.post("/api/notifications/preview", json={}).status_code == 422
+    # 不存在的個案：預覽與派發都屬「找不到」。
+    assert client.get("/api/cases/no-such-case/notice-preview").status_code == 404
+    assert client.post("/api/cases/no-such-case/notifications").status_code == 404
+
+
+def test_notice_worker_disabled_by_default(tmp_path):
+    """conftest 預設 GRANTFLOW_WORKER=0：單元測試不得起背景 worker。"""
+    api = app.create_app(tmp_path / "cases.sqlite3")
+    with TestClient(api, client=("127.0.0.1", 41002)) as client:
+        client.headers.update(_headers("demo"))
+        assert client.get("/healthz").status_code == 200
+        assert getattr(api.state, "delivery_worker", None) is None
+        assert "grantflow-notice-worker" not in [row.name for row in threading.enumerate()]
+    assert "grantflow-notice-worker" not in [row.name for row in threading.enumerate()]
+
+
+def test_notice_worker_audit_callback_writes_case_audit(tmp_path):
+    """worker 回呼契約：actor 固定「系統（通知）」、detail 附通知編號、不遞增版本。"""
+    client = _client(tmp_path / "cases.sqlite3")
+    signed = _sign_case(client)
+    workspace = client.app.state.workspace
+    # 直接呼叫 lifespan 掛給 worker 的同一個回呼（不必等背景執行緒的輪詢）。
+    app._notice_audit_callback(workspace)(
+        signed["id"], "notice_sent", "通知已寄出（file）", "notice-1")
+    detail = client.get(f"/api/cases/{signed['id']}").json()
+    last = detail["audit"][-1]
+    assert (last["action"], last["actor"]) == ("notice_sent", "系統（通知）")
+    assert last["detail"].endswith("（notice-1）")
+    assert detail["revision"] == signed["revision"]   # 稽核不遞增業務版本
+
+
+def test_notice_worker_lifespan_starts_and_stops(tmp_path, monkeypatch, capsys):
+    """start_worker=True 明確覆寫環境設定：lifespan 起停 worker，transport 提示不丟棄。"""
+    monkeypatch.setenv("GRANTFLOW_WORKER_INTERVAL", "30")   # 測試期間不真的跑一輪
+    api = app.create_app(tmp_path / "cases.sqlite3", start_worker=True)
+    assert "[notice]" in capsys.readouterr().out
+    with TestClient(api, client=("127.0.0.1", 41003)) as client:
+        client.headers.update(_headers("demo"))
+        assert client.get("/healthz").status_code == 200
+        worker = api.state.delivery_worker
+        assert worker is not None and worker.is_alive()
+    worker.join(10)
+    assert not worker.is_alive()

@@ -1,5 +1,11 @@
+import os
 import sys
 from pathlib import Path
+
+
+# 單元測試不啟背景通知 worker：讓 create_app 預設就不起執行緒（E2E 伺服器會
+# 以環境變數明確覆寫成 1，見 tests/test_browser_e2e.py）。
+os.environ.setdefault("GRANTFLOW_WORKER", "0")
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
