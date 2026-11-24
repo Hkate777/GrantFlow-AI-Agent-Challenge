@@ -164,6 +164,49 @@ class Transport(Protocol):
     def send(self, notification: dict, from_address: str) -> DeliveryResult: ...
 
 
+# 通知編號會直接成為 outbox 檔名：只接受安全字元集，杜絕路徑穿越與超長檔名。
+NOTICE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# STARTTLS 只在明確的否定值下關閉；其餘（含未設定）一律要求 TLS，避免帳密走明文。
+STARTTLS_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def _notice_id(notification: dict) -> tuple[str, DeliveryResult | None]:
+    """驗證 outbox 檔名用的通知編號；不合格回 permanent，不讓例外穿出。"""
+    if not isinstance(notification, dict):
+        return "", DeliveryResult("permanent", "通知內容無效：通知必須是物件。")
+    raw = notification.get("id")
+    if not isinstance(raw, str) or not NOTICE_ID.match(raw):
+        return "", DeliveryResult("permanent", "通知編號無效，不能作為 outbox 檔名。")
+    return raw, None
+
+
+def _starttls_enabled(value) -> bool:
+    """TLS 預設開啟；只有 0/false/no/off（不分大小寫、容許前後空白）才關閉。"""
+    if value is None:
+        return True
+    return str(value).strip().casefold() not in STARTTLS_OFF
+
+
+def _number(env: dict, key: str, default: float) -> tuple[float, bool]:
+    """讀數值型設定：未設定回預設值，無法解析則回報 False（不讓 int()/float() 拋例外）。"""
+    raw = env.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default, True
+    try:
+        return float(str(raw).strip()), True
+    except (TypeError, ValueError):
+        return default, False
+
+
+def _prepare(notification: dict, from_address: str
+             ) -> tuple[EmailMessage | None, DeliveryResult | None]:
+    """組訊息；畸形資料（壞 JSON、缺 address、標頭換行）一律轉 permanent 失敗。"""
+    try:
+        return _message(notification, from_address), None
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return None, DeliveryResult("permanent", f"通知內容無效：{_short(exc)}")
+
+
 def _message(notification: dict, from_address: str) -> EmailMessage:
     message = EmailMessage()
     recipients = json.loads(notification.get("recipients_json") or "[]")
@@ -186,13 +229,23 @@ class FileTransport:
         self.from_address = from_address
 
     def send(self, notification: dict, from_address: str) -> DeliveryResult:
+        notice_id, invalid = _notice_id(notification)
+        if invalid is not None:
+            return invalid
+        message, failure = _prepare(notification, from_address or self.from_address)
+        if failure is not None:
+            return failure
         self.directory.mkdir(parents=True, exist_ok=True)
-        path = self.directory / f"{notification['id']}.eml"
-        if not path.exists():
-            # outbox 檔案要能直接用文字編輯器檢視，所以標頭與正文一律以 UTF-8 直寫；
-            # 經 SMTP 寄送時仍用預設政策（RFC 2047 編碼），兼容不支援 SMTPUTF8 的伺服器。
-            message = _message(notification, from_address or self.from_address)
-            path.write_bytes(message.as_bytes(policy=email.policy.SMTPUTF8))
+        path = self.directory / f"{notice_id}.eml"
+        # outbox 檔案要能直接用文字編輯器檢視，所以標頭與正文一律以 UTF-8 直寫；
+        # 經 SMTP 寄送時仍用預設政策（RFC 2047 編碼），兼容不支援 SMTPUTF8 的伺服器。
+        data = message.as_bytes(policy=email.policy.SMTPUTF8)
+        try:
+            with open(path, "xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            # 冪等重送：同編號已寫過就保留原檔，不覆寫（"xb" 令此保證對併發亦成立）。
+            return DeliveryResult("sent", "outbox 已有同編號檔案，保留原檔。", str(path))
         return DeliveryResult("sent", "已寫入檔案型 outbox。", str(path))
 
 
@@ -219,7 +272,10 @@ class SmtpTransport:
         self.from_address = from_address
 
     def send(self, notification: dict, from_address: str) -> DeliveryResult:
-        message = _message(notification, from_address or self.from_address)
+        message, failure = _prepare(notification, from_address or self.from_address)
+        if failure is not None:
+            return failure
+        refused: dict = {}
         try:
             with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as client:
                 client.ehlo()
@@ -228,9 +284,11 @@ class SmtpTransport:
                     client.ehlo()
                 if self.username:
                     client.login(self.username, self.password)
-                client.send_message(message)
+                refused = client.send_message(message) or {}
         except smtplib.SMTPRecipientsRefused as exc:
-            return DeliveryResult("permanent", f"收件人被拒：{_short(exc)}")
+            # 全部被拒：不重送，交退信佇列處理，避免對任何收件者重複投遞。
+            return DeliveryResult(
+                "permanent", f"收件人全部被拒：{len(exc.recipients)} 位未送達，已交退信佇列。")
         except smtplib.SMTPSenderRefused as exc:
             return DeliveryResult("permanent", f"寄件人被拒：{_short(exc)}")
         except smtplib.SMTPResponseException as exc:
@@ -238,6 +296,10 @@ class SmtpTransport:
             return DeliveryResult(outcome, f"SMTP {exc.smtp_code}")
         except (smtplib.SMTPException, OSError, TimeoutError) as exc:
             return DeliveryResult("retryable", f"連線或傳輸失敗：{_short(exc)}")
+        if refused:
+            # 部分被拒一律 permanent：重送會令已接受的收件人重複收信，交由退信佇列。
+            return DeliveryResult(
+                "permanent", f"部分收件人被拒：{len(refused)} 位未送達，已交退信佇列。")
         return DeliveryResult("sent", "", message["Message-ID"])
 
 
@@ -253,29 +315,39 @@ def select_transport(env: dict, *, remote_access: bool, outbox_dir: Path
     outbound = (env.get("GRANTFLOW_OUTBOUND") or "").strip() == "1"
     host = (env.get("GRANTFLOW_SMTP_HOST") or "").strip()
     from_address = (env.get("GRANTFLOW_NOTICE_FROM") or "").strip()
-    if requested == "file":
-        notes.append("未啟用 smtp，通知只寫入檔案型 outbox；如需寄信請設 "
-                     "GRANTFLOW_NOTICE_TRANSPORT=smtp 與 GRANTFLOW_OUTBOUND=1。")
+
+    def fallback(note: str) -> tuple[Transport, list[str]]:
+        """回落檔案型 outbox，並把原因交回啟動流程顯示。"""
+        notes.append(note)
         return FileTransport(outbox_dir, from_address or "grantflow@localhost"), notes
+
+    if requested == "file":
+        return fallback("未啟用 smtp，通知只寫入檔案型 outbox；如需寄信請設 "
+                        "GRANTFLOW_NOTICE_TRANSPORT=smtp 與 GRANTFLOW_OUTBOUND=1。")
     if requested != "smtp":
         raise ValueError(f"不支援的通知 transport：{requested}")
     if not outbound:
         message = "未設 GRANTFLOW_OUTBOUND=1，smtp 不會啟用"
         if remote_access:
             raise ValueError(message + "（遠端部署必須明確設定或改用 file）。")
-        notes.append(message + "；已回落 file transport。")
-        return FileTransport(outbox_dir, from_address or "grantflow@localhost"), notes
+        return fallback(message + "；已回落 file transport。")
     if not host or not from_address:
         message = "smtp 需設定 GRANTFLOW_SMTP_HOST 與 GRANTFLOW_NOTICE_FROM"
         if remote_access:
             raise ValueError(message + "。")
-        notes.append(message + "；已回落 file transport。")
-        return FileTransport(outbox_dir, from_address or "grantflow@localhost"), notes
+        return fallback(message + "；已回落 file transport。")
+    port, port_ok = _number(env, "GRANTFLOW_SMTP_PORT", 587)
+    timeout, timeout_ok = _number(env, "GRANTFLOW_SMTP_TIMEOUT", 30)
+    if not port_ok or not timeout_ok:
+        key = "GRANTFLOW_SMTP_PORT" if not port_ok else "GRANTFLOW_SMTP_TIMEOUT"
+        message = f"{key} 必須是數字"
+        if remote_access:
+            raise ValueError(message + "。")
+        return fallback(message + "；已回落 file transport。")
     transport = SmtpTransport(
-        host, int(env.get("GRANTFLOW_SMTP_PORT") or 587),
-        starttls=(env.get("GRANTFLOW_SMTP_STARTTLS") or "1") == "1",
+        host, int(port),
+        starttls=_starttls_enabled(env.get("GRANTFLOW_SMTP_STARTTLS")),
         username=(env.get("GRANTFLOW_SMTP_USER") or "").strip(),
         password=(env.get("GRANTFLOW_SMTP_PASSWORD") or ""),
-        timeout=float(env.get("GRANTFLOW_SMTP_TIMEOUT") or 30),
-        from_address=from_address)
+        timeout=timeout, from_address=from_address)
     return transport, notes

@@ -303,3 +303,121 @@ def test_select_transport_rejects_unknown_name(tmp_path):
         select_transport({"GRANTFLOW_NOTICE_TRANSPORT": "smpt"}, remote_access=False,
                          outbox_dir=tmp_path)
 
+
+def _smtp_env(**overrides):
+    env = {"GRANTFLOW_NOTICE_TRANSPORT": "smtp", "GRANTFLOW_OUTBOUND": "1",
+           "GRANTFLOW_SMTP_HOST": "mail.example.test",
+           "GRANTFLOW_NOTICE_FROM": "n@example.test"}
+    env.update(overrides)
+    return env
+
+
+@pytest.mark.parametrize("raw", [None, "true", "TRUE", "1", "yes", " 2 "])
+def test_select_transport_enables_starttls_unless_explicitly_off(tmp_path, raw):
+    env = _smtp_env()
+    if raw is not None:
+        env["GRANTFLOW_SMTP_STARTTLS"] = raw
+    transport, _notes = select_transport(env, remote_access=True, outbox_dir=tmp_path)
+    assert transport.name == "smtp" and transport.starttls is True
+
+
+@pytest.mark.parametrize("raw", ["0", "false", " No ", "OFF", "off"])
+def test_select_transport_disables_starttls_only_on_explicit_false(tmp_path, raw):
+    transport, _notes = select_transport(_smtp_env(GRANTFLOW_SMTP_STARTTLS=raw),
+                                         remote_access=True, outbox_dir=tmp_path)
+    assert transport.starttls is False
+
+
+def test_select_transport_uses_default_port_and_timeout_when_unset(tmp_path):
+    transport, notes = select_transport(_smtp_env(), remote_access=True, outbox_dir=tmp_path)
+    assert transport.port == 587 and transport.timeout == 30 and notes == []
+    blank, _notes = select_transport(_smtp_env(GRANTFLOW_SMTP_PORT="   "),
+                                     remote_access=True, outbox_dir=tmp_path)
+    assert blank.port == 587
+
+
+@pytest.mark.parametrize("key", ["GRANTFLOW_SMTP_PORT", "GRANTFLOW_SMTP_TIMEOUT"])
+def test_select_transport_falls_back_locally_on_non_numeric_settings(tmp_path, key):
+    env = _smtp_env(**{key: "not-a-number"})
+    transport, notes = select_transport(env, remote_access=False, outbox_dir=tmp_path)
+    assert transport.name == "file" and any(key in note for note in notes)
+    with pytest.raises(ValueError, match=key):
+        select_transport(env, remote_access=True, outbox_dir=tmp_path)
+
+
+def test_file_transport_rejects_malformed_notification(tmp_path):
+    broken = {"id": "n-1", "recipients_json": "not json"}
+    result = FileTransport(tmp_path).send(broken, "grantflow@example.test")
+    assert result.outcome == "permanent" and "通知內容無效" in result.detail
+    assert not (tmp_path / "n-1.eml").exists()
+
+    missing_address = {"id": "n-2",
+                       "recipients_json": json.dumps([{"kind": "applicant"}])}
+    assert FileTransport(tmp_path).send(missing_address, "f@example.test").outcome == "permanent"
+
+    header_break = {"id": "n-3", "subject": "結果\r\nBcc: evil@example.test",
+                    "recipients_json": json.dumps(
+                        [{"kind": "applicant", "address": "a@example.test"}])}
+    assert FileTransport(tmp_path).send(header_break, "f@example.test").outcome == "permanent"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("bad_id", ["../escape", "a/b", "", "x" * 65, "n-1.eml/..", "n 1"])
+def test_file_transport_rejects_unsafe_notification_id(tmp_path, bad_id):
+    notification = _notification()
+    notification["id"] = bad_id
+    result = FileTransport(tmp_path).send(notification, "grantflow@example.test")
+    assert result.outcome == "permanent" and "通知編號" in result.detail
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_smtp_transport_rejects_malformed_notification_without_connecting(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("畸形通知不應建立 SMTP 連線")
+
+    monkeypatch.setattr(smtplib, "SMTP", boom)
+    transport = SmtpTransport("mail.example.test", 25, starttls=False, username="",
+                              password="", timeout=5, from_address="n@example.test")
+    result = transport.send({"id": "n-1", "recipients_json": "not json"}, "n@example.test")
+    assert result.outcome == "permanent" and "通知內容無效" in result.detail
+
+
+def test_smtp_transport_reports_partial_refusal_as_permanent(monkeypatch):
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=30): pass
+        def ehlo(self): pass
+        def starttls(self, context=None): pass
+        def login(self, user, password): pass
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def send_message(self, message, from_addr=None, to_addrs=None):
+            return {"bad@example.test": (550, b"nope")}
+        def quit(self): pass
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    transport = SmtpTransport("mail.example.test", 25, starttls=False, username="",
+                              password="", timeout=5, from_address="n@example.test")
+    result = transport.send(_notification(), "n@example.test")
+    assert result.outcome == "permanent" and "1 位" in result.detail
+    assert result.remote_ref == ""
+
+
+def test_smtp_transport_reports_full_refusal_with_count(monkeypatch):
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=30): pass
+        def ehlo(self): pass
+        def starttls(self, context=None): pass
+        def login(self, user, password): pass
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def send_message(self, message, from_addr=None, to_addrs=None):
+            raise smtplib.SMTPRecipientsRefused(
+                {"a@example.test": (550, b"no"), "c@example.test": (550, b"no")})
+        def quit(self): pass
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    transport = SmtpTransport("mail.example.test", 25, starttls=False, username="",
+                              password="", timeout=5, from_address="n@example.test")
+    result = transport.send(_notification(), "n@example.test")
+    assert result.outcome == "permanent" and "2 位" in result.detail
+
