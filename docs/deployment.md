@@ -49,7 +49,7 @@
 | `GRANTFLOW_NOTICE_BACKOFF_CAP` | 重試退避上限（秒） | `3600` |
 | `GRANTFLOW_NOTICE_SEND_TIMEOUT` | 判定 `sending` 逾時的秒數；逾時由下一輪回收並算一次嘗試 | `120` |
 
-數值變數會被夾在合理範圍內，例如連線埠限制在 1 至 65535，避免誤設造成服務異常。
+數值變數會被夾在合理範圍內，例如連線埠限制在 1 至 65535、worker 間隔下限 0.1 秒、嘗試次數下限 1、逾時下限 1 秒、退避不為負。非數字或非有限值（`inf`／`nan`）不是合法設定：worker 的間隔／次數／退避／逾時會回退到預設值（且只在 `GRANTFLOW_WORKER` 啟用時才解析，停用 worker 不會因這些變數打錯而啟動失敗）；SMTP 的 `GRANTFLOW_SMTP_PORT`／`GRANTFLOW_SMTP_TIMEOUT` 在遠端模式仍會令啟動失敗，本機模式則回落 `file` 並在日誌說明。
 
 ## 二之一、通知寄送
 

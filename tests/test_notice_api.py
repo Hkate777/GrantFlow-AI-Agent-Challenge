@@ -5,10 +5,15 @@ worker 的案例（Task 6）。單元測試一律不啟背景 worker：``_client
 ``start_worker=False``，conftest 亦預設 ``GRANTFLOW_WORKER=0``。
 """
 import base64
+import hashlib
 import json
+import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -501,3 +506,164 @@ def test_worker_script_once_returns_one_when_notice_dead(tmp_path, capsys):
     audit = client.get(f"/api/cases/{signed['id']}").json()["audit"]
     dead = [row for row in audit if row["action"] == "notice_dead"]
     assert len(dead) == 1 and dead[0]["actor"] == "系統（通知）"
+
+
+# ---------- 最終整支審查整改：取消後重派、確認時輸出閘門、數值設定與真實 worker ----------
+
+def test_cancelled_notice_is_requeued_on_redispatch(tmp_path):
+    """取消後重派必須復活同一條佇列列（規格 §5）：回 created=true 且不再是待派發。
+
+    修正前：取消後同鍵重派只回既有（cancelled）記錄，批次派發回報 duplicate，
+    但 pending_notices 仍把個案列為待派發——操作員會反覆確認一個永遠不動的佇列。
+    """
+    client = _client(tmp_path / "cases.sqlite3")
+    signed = _sign_case(client)
+    workspace = client.app.state.workspace
+    first = workspace.notice_dispatch(signed["id"], "經辦")
+    assert first["created"] is True
+    notice_id = first["notification"]["id"]
+
+    assert client.post(f"/api/notifications/{notice_id}/cancel",
+                       json={"reason": "派錯了"}).json()["state"] == "cancelled"
+    assert workspace.pending_notices()["total"] == 1      # 取消＝未派發
+
+    again = workspace.notice_dispatch(signed["id"], "經辦")
+    assert again["created"] is True
+    assert (again["notification"]["id"], again["notification"]["state"]) == \
+        (notice_id, "queued")
+    assert workspace.pending_notices()["total"] == 0
+    assert workspace.notices(case_id=signed["id"])["total"] == 1   # 復活原列，不新增
+
+    # 已是有效通知（queued）時再派發：維持 created=false，不重複通知也不重複稽核。
+    duplicate = workspace.notice_dispatch(signed["id"], "經辦")
+    assert duplicate["created"] is False and duplicate["notification"]["state"] == "queued"
+    actions = [row["action"] for row in
+               client.get(f"/api/cases/{signed['id']}").json()["audit"]]
+    assert (actions.count("notice_queued"), actions.count("notice_cancelled")) == (2, 1)
+
+    # 批次派發對「取消後重派」同樣回報 created，不是 duplicate。
+    assert client.post(f"/api/notifications/{notice_id}/cancel",
+                       json={"reason": "再取消一次"}).status_code == 200
+    batch = client.post("/api/notifications/dispatch", json={"case_ids": [signed["id"]]})
+    assert batch.status_code == 200
+    rows = batch.json()["results"]
+    assert [row["status"] for row in rows] == ["created"]
+    assert rows[0]["notification"]["state"] == "queued"
+
+
+def test_dispatch_gates_confirm_time_body_and_audits_hits(tmp_path):
+    """確認派發時正文整體再過輸出閘門（規格 §6）：存檔的是閘門後文字，命中寫稽核。
+
+    簽發時只檢查 decision.notice；頁腳是派發時才拼接的外部文字。台賬外金額
+    只標記不竄改，頁腳電郵則由去識別化取代——兩者都必須反映在實際落庫的正文。
+    """
+    configs = _configs_with_notice(tmp_path)
+    (configs / "notices" / "HK-ACC-2027.yaml").write_text(
+        'footer: "查詢：secretariat@example.test；本計劃另設上限 HK$999,999。"\n',
+        encoding="utf-8")
+    client = _client(tmp_path / "cases.sqlite3", configs=configs)
+    signed = _sign_case(client)
+    workspace = client.app.state.workspace
+
+    preview = workspace.notice_preview(signed["id"])
+    assert "999,999" in preview["draft"]["body"]          # 預覽不落庫、不經閘門
+    assert "secretariat@example.test" in preview["draft"]["body"]
+
+    notification = workspace.notice_dispatch(signed["id"], "經辦")["notification"]
+    body = notification["body"]
+    assert "999,999" in body                       # 台賬外數字只標記，不竄改原文
+    assert "secretariat@example.test" not in body  # 敏感值以佔位符取代
+    assert "[EMAIL_" in body
+    assert notification["body_hash"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+    queued = [row for row in
+              client.get(f"/api/cases/{signed['id']}").json()["audit"]
+              if row["action"] == "notice_queued"]
+    assert len(queued) == 1
+    assert "輸出閘門命中" in queued[0]["detail"] and "數字幻覺" in queued[0]["detail"]
+
+
+def test_disabled_worker_ignores_unparsable_numeric_env(tmp_path):
+    """GRANTFLOW_WORKER=0 時數值設定不得令 import app 失敗（修正前 import 即爆）。
+
+    於子行程真正重跑 `python -c "import app"` 才有意義：in-process 的 ``app`` 已
+    在 conftest 設定環境前 import 完畢，重現不到「import 時就解析數值」的缺陷。
+    """
+    env = {**os.environ,
+           "GRANTFLOW_DB": str(tmp_path / "cases.sqlite3"),
+           "GRANTFLOW_WORKER": "0",
+           "GRANTFLOW_WORKER_INTERVAL": "abc",
+           "GRANTFLOW_NOTICE_MAX_ATTEMPTS": "many",
+           "GRANTFLOW_NOTICE_BACKOFF_BASE": "-5",
+           "GRANTFLOW_NOTICE_BACKOFF_CAP": "inf",
+           "GRANTFLOW_NOTICE_SEND_TIMEOUT": "0",
+           "GRANTFLOW_NOTICE_TRANSPORT": "file",
+           "PYTHONIOENCODING": "utf-8"}
+    env.pop("GRANTFLOW_OUTBOUND", None)
+    script = (
+        "from fastapi.testclient import TestClient\n"
+        "import app\n"
+        "with TestClient(app.app, client=('127.0.0.1', 41010)) as client:\n"
+        "    assert client.get('/healthz').status_code == 200\n"
+        "print('served')\n")
+    done = subprocess.run([sys.executable, "-c", script], cwd=BASE, env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert "served" in done.stdout
+
+
+def test_notice_worker_limits_clamp_bad_numeric_env(tmp_path, monkeypatch):
+    """啟用 worker 時的數值設定：非法值回預設、超範圍夾緊，且不影響啟動。"""
+    monkeypatch.setenv("GRANTFLOW_WORKER_INTERVAL", "30")
+    monkeypatch.setenv("GRANTFLOW_NOTICE_MAX_ATTEMPTS", "0")
+    monkeypatch.setenv("GRANTFLOW_NOTICE_BACKOFF_BASE", "-5")
+    monkeypatch.setenv("GRANTFLOW_NOTICE_BACKOFF_CAP", "not-a-number")
+    monkeypatch.setenv("GRANTFLOW_NOTICE_SEND_TIMEOUT", "0")
+    api = app.create_app(tmp_path / "cases.sqlite3", start_worker=True)
+    with TestClient(api, client=("127.0.0.1", 41011)) as client:
+        assert client.get("/healthz").status_code == 200
+        worker = api.state.delivery_worker
+        assert worker is not None and worker.interval == 30
+        assert worker.limits == {"max_attempts": 1, "backoff_base": 0,
+                                 "backoff_cap": 3600, "send_timeout": 1}
+    worker.join(10)
+    assert not worker.is_alive()
+
+
+def test_worker_delivers_queued_notice_to_file_outbox(tmp_path, monkeypatch):
+    """真實背景 worker（生產路徑）：0.1 秒一輪把 queued 通知寫成 .eml 並回寫審計。"""
+    database = tmp_path / "cases.sqlite3"
+    outbox = tmp_path / "outbox"
+    monkeypatch.setenv("GRANTFLOW_NOTICE_TRANSPORT", "file")
+    monkeypatch.delenv("GRANTFLOW_OUTBOUND", raising=False)
+    monkeypatch.setenv("GRANTFLOW_OUTBOX_DIR", str(outbox))
+    monkeypatch.setenv("GRANTFLOW_WORKER_INTERVAL", "0.1")
+    client = _client(database)
+    signed = _sign_case(client)
+    notice_id = client.post(
+        f"/api/cases/{signed['id']}/notifications").json()["notification"]["id"]
+
+    api = app.create_app(database, start_worker=True)
+    with TestClient(api, client=("127.0.0.1", 41012)) as live:
+        live.headers.update(_headers("demo"))
+        deadline = time.monotonic() + 15
+        state = ""
+        while time.monotonic() < deadline:
+            state = live.get(f"/api/notifications/{notice_id}").json().get("state", "")
+            if state == "sent":
+                break
+            time.sleep(0.2)
+        assert state == "sent", f"通知未在期限內寄出（state={state!r}）"
+        # 審計在狀態提交後才寫：再看一次個案稽核，最多等同樣的期限。
+        audit: list[dict] = []
+        while time.monotonic() < deadline:
+            audit = live.get(f"/api/cases/{signed['id']}").json()["audit"]
+            if any(row["action"] == "notice_sent" for row in audit):
+                break
+            time.sleep(0.2)
+        worker = api.state.delivery_worker
+    worker.join(10)
+    assert not worker.is_alive()
+    assert (outbox / f"{notice_id}.eml").is_file()
+    sent = [row for row in audit if row["action"] == "notice_sent"]
+    assert len(sent) == 1 and sent[0]["actor"] == "系統（通知）"

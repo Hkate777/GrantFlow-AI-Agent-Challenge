@@ -55,6 +55,14 @@ def _reason(value: str) -> str:
     return value.strip()
 
 
+def _gate_note(hits: dict[str, int]) -> str:
+    """輸出閘門命中摘要：只記類型與次數，不含原始敏感值。"""
+    if not hits:
+        return ""
+    return "輸出閘門命中：" + "、".join(
+        f"{kind}×{count}" for kind, count in sorted(hits.items())) + "，需人工覆核。"
+
+
 def _project(data: dict) -> tuple[list[Milestone], list[PeriodicReport], list[Disbursement]]:
     return ([Milestone(**item) for item in data["milestones"]],
             [PeriodicReport(**item) for item in data["periodic_reports"]],
@@ -416,26 +424,48 @@ class Workspace:
 
         與預覽的差別是這裡不接受任何阻斷原因——未簽發或收件人無效一律衝突，
         避免把半成品的通知送進佇列。冪等鍵相同時不覆寫既有通知，也不重複稽核。
+        唯一例外是已取消的通知（規格 §5）：它從未寄出，重派即把同一列重新排入
+        佇列（created=True 並記新的 notice_queued），否則該個案會一直留在待派發
+        清單卻永遠只回報 duplicate；已寄出、死信、退信等仍回 created=False，
+        須由操作員明確「重送」。
+
+        正文在寫入前再過一次輸出閘門（規格 §6）：簽發時只檢查 decision.notice，
+        頁腳與免責聲明是派發時才拼接的外部文字，命中只記錄在審計，不阻斷派發。
         """
         actor = _actor(actor)
         detail, config = self._case_detail(case_id)
         draft = build_draft(detail, config)
         if draft.blockers:
             raise WorkspaceConflict("；".join(draft.blockers))
-        body_hash = hashlib.sha256(draft.body.encode("utf-8")).hexdigest()
         with self.store.transaction(write=True) as connection:
             case = self.store.get(connection, case_id)
+            # 數字台賬用可信原始數據：申請表、簽發時的評估與計劃預算上限。
+            # detail["assessment"] 就是簽發時保存的 assessment（_view 投影取自
+            # decision），與 build_draft 取用的通知正文同一份。
+            from .guard import build_ledger
+            program = self.programs.get(detail["program_id"]) or self._snapshot_program(case)
+            body, gate_hits = gate_text(
+                draft.body, ledger=build_ledger(
+                    _application(case), detail.get("assessment") or {},
+                    program.budget_cap if program else None))
+            body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
             notification, created = delivery.insert_notification(
                 connection, case_id=case_id, decision_at=draft.decision_at,
                 rule_version=draft.rule_version,
                 recipients=json.dumps([asdict(row) for row in draft.recipients],
                                       ensure_ascii=False),
-                subject=draft.subject, body=draft.body, body_hash=body_hash,
+                subject=draft.subject, body=body, body_hash=body_hash,
                 idempotency_key=draft.idempotency_key, created_by=actor)
             if created:
                 _event(case, "notice_queued", actor,
-                       f"通知已排入派發佇列（{notification['id']}）。")
-                self.store.update(connection, case)
+                       f"通知已排入派發佇列（{notification['id']}）。{_gate_note(gate_hits)}")
+            elif notification["state"] == "cancelled" and delivery.requeue_notification(
+                    connection, notification["id"], _now()):
+                notification = delivery.get_notification(connection, notification["id"])
+                created = True
+                _event(case, "notice_queued", actor,
+                       f"已取消的通知重新排入佇列（{notification['id']}）。")
+            self.store.update(connection, case)
         return {"created": created, "notification": notification}
 
     def notices(self, *, states=None, case_id=None, limit=None, offset=0) -> dict:

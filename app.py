@@ -32,7 +32,7 @@ from kkg.delivery import DeliveryWorker, MissingNotification, ensure_schema
 from kkg.guard import review_output, scan_prompt_injection
 from kkg.llm import MockLLM, get_llm
 from kkg.models import Finding, FindingType, Milestone, ReviewScore, Severity, identity_key
-from kkg.notice import select_transport
+from kkg.notice import env_number, select_transport
 from kkg.output_gate import gate_bundle, gate_directory, gate_text
 from kkg.pipeline import Pipeline, load_applications
 from kkg.privacy import scan_sensitive
@@ -336,8 +336,25 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     # start_worker 明確傳參優先（E2E 與測試靠它），否則讀環境變數，未設視為啟用。
     worker_enabled = ((os.environ.get("GRANTFLOW_WORKER", "1") != "0")
                       if start_worker is None else start_worker)
-    # 間隔下限 0.1 秒：0 或負數會讓 worker 退化成緊密輪詢、反覆打資料庫。
-    worker_interval = max(0.1, float(os.environ.get("GRANTFLOW_WORKER_INTERVAL") or 2.0))
+    # 寄送數值設定只在 worker 啟用時解析：停用 worker 的部署（含單元測試）不該
+    # 因為打錯的 GRANTFLOW_NOTICE_* 而連 import app 都失敗。非法值一律回預設，
+    # 超範圍值夾緊（間隔下限 0.1 秒、嘗試次數下限 1、退避不為負、逾時下限 1 秒）。
+    worker_interval = 2.0
+    worker_limits: dict[str, int] = {}
+    if worker_enabled:
+        environment = dict(os.environ)
+        worker_interval, _ = env_number(environment, "GRANTFLOW_WORKER_INTERVAL", 2.0,
+                                        kind=float, minimum=0.1)
+        worker_limits = {
+            "max_attempts": env_number(environment, "GRANTFLOW_NOTICE_MAX_ATTEMPTS", 5,
+                                       kind=int, minimum=1)[0],
+            "backoff_base": env_number(environment, "GRANTFLOW_NOTICE_BACKOFF_BASE", 30,
+                                       kind=int, minimum=0)[0],
+            "backoff_cap": env_number(environment, "GRANTFLOW_NOTICE_BACKOFF_CAP", 3600,
+                                      kind=int, minimum=0)[0],
+            "send_timeout": env_number(environment, "GRANTFLOW_NOTICE_SEND_TIMEOUT", 120,
+                                       kind=int, minimum=1)[0],
+        }
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -349,10 +366,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                 # 寄送結果回寫個案審計（不遞增業務版本）。
                 on_event=_notice_audit_callback(workspace),
                 from_address=os.environ.get("GRANTFLOW_NOTICE_FROM", ""),
-                max_attempts=int(os.environ.get("GRANTFLOW_NOTICE_MAX_ATTEMPTS") or 5),
-                backoff_base=int(os.environ.get("GRANTFLOW_NOTICE_BACKOFF_BASE") or 30),
-                backoff_cap=int(os.environ.get("GRANTFLOW_NOTICE_BACKOFF_CAP") or 3600),
-                send_timeout=int(os.environ.get("GRANTFLOW_NOTICE_SEND_TIMEOUT") or 120))
+                **worker_limits)
             worker.start()
             _app.state.delivery_worker = worker
         try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import email.policy
 import hashlib
 import json
+import math
 import re
 import smtplib
 import ssl
@@ -187,15 +188,30 @@ def _starttls_enabled(value) -> bool:
     return str(value).strip().casefold() not in STARTTLS_OFF
 
 
-def _number(env: dict, key: str, default: float) -> tuple[float, bool]:
-    """讀數值型設定：未設定回預設值，無法解析則回報 False（不讓 int()/float() 拋例外）。"""
-    raw = env.get(key)
+def env_number(env: dict, name: str, default, *, kind=int,
+               minimum=None, maximum=None) -> tuple[int | float, bool]:
+    """讀數值型環境設定，回傳 ``(值, 是否可用)``：非法的環境變數不得令程序起不來。
+
+    空白／未設定視為「用預設值」且可用（``(default, True)``）；無法解析或非有限
+    值（nan／inf）回 ``(default, False)``，由呼叫端決定要提示、中止還是忽略；
+    超範圍的值夾到 ``[minimum, maximum]``，避免 0 次嘗試、負退避或 0 秒間隔
+    這類「打錯字就變緊密重試」的設定真的生效。
+    """
+    raw = env.get(name)
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default, True
     try:
-        return float(str(raw).strip()), True
+        value = float(str(raw).strip())
     except (TypeError, ValueError):
         return default, False
+    if not math.isfinite(value):
+        return default, False
+    value = int(value) if kind is int else float(value)
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value, True
 
 
 def _prepare(notification: dict, from_address: str
@@ -336,8 +352,12 @@ def select_transport(env: dict, *, remote_access: bool, outbox_dir: Path
         if remote_access:
             raise ValueError(message + "。")
         return fallback(message + "；已回落 file transport。")
-    port, port_ok = _number(env, "GRANTFLOW_SMTP_PORT", 587)
-    timeout, timeout_ok = _number(env, "GRANTFLOW_SMTP_TIMEOUT", 30)
+    # 埠與逾時容許打錯字：非法／非有限值在本機模式只提示並回落 file，遠端模式
+    # 仍以 ValueError 中止啟動（避免「以為已寄出」）；超範圍值夾到合法區間。
+    port, port_ok = env_number(env, "GRANTFLOW_SMTP_PORT", 587,
+                               kind=int, minimum=1, maximum=65535)
+    timeout, timeout_ok = env_number(env, "GRANTFLOW_SMTP_TIMEOUT", 30,
+                                     kind=float, minimum=1)
     if not port_ok or not timeout_ok:
         key = "GRANTFLOW_SMTP_PORT" if not port_ok else "GRANTFLOW_SMTP_TIMEOUT"
         message = f"{key} 必須是數字"
@@ -345,7 +365,7 @@ def select_transport(env: dict, *, remote_access: bool, outbox_dir: Path
             raise ValueError(message + "。")
         return fallback(message + "；已回落 file transport。")
     transport = SmtpTransport(
-        host, int(port),
+        host, port,
         starttls=_starttls_enabled(env.get("GRANTFLOW_SMTP_STARTTLS")),
         username=(env.get("GRANTFLOW_SMTP_USER") or "").strip(),
         password=(env.get("GRANTFLOW_SMTP_PASSWORD") or ""),

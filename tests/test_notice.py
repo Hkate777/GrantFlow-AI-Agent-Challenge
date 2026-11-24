@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from kkg.notice import (DeliveryResult, FakeTransport, FileTransport, NoticeConfig,
-                        SmtpTransport, build_draft, load_notice_config,
+                        SmtpTransport, build_draft, env_number, load_notice_config,
                         select_transport)
 
 
@@ -343,6 +343,41 @@ def test_select_transport_falls_back_locally_on_non_numeric_settings(tmp_path, k
     assert transport.name == "file" and any(key in note for note in notes)
     with pytest.raises(ValueError, match=key):
         select_transport(env, remote_access=True, outbox_dir=tmp_path)
+
+
+def test_env_number_defaults_clamps_and_rejects_non_finite():
+    """共用的數值解析：空白＝預設、非法／非有限值回報不可用、超範圍夾緊。"""
+    assert env_number({}, "X", 2.0, kind=float, minimum=0.1) == (2.0, True)
+    assert env_number({"X": "   "}, "X", 5, kind=int, minimum=1) == (5, True)
+    assert env_number({"X": "abc"}, "X", 5, kind=int, minimum=1) == (5, False)
+    assert env_number({"X": "0"}, "X", 5, kind=int, minimum=1) == (1, True)
+    assert env_number({"X": "-5"}, "X", 30, kind=int, minimum=0) == (0, True)
+    assert env_number({"X": "30.5"}, "X", 30, kind=float, minimum=1) == (30.5, True)
+    assert env_number({"X": "70000"}, "X", 587, kind=int,
+                      minimum=1, maximum=65535) == (65535, True)
+    for raw in ("inf", "-inf", "nan"):
+        assert env_number({"X": raw}, "X", 587, kind=int,
+                          minimum=1, maximum=65535) == (587, False)
+
+
+def test_select_transport_handles_non_finite_and_out_of_range_numbers(tmp_path):
+    """inf／nan 不得令端口或逾時失控：本機回落 file 並提示，遠端明確失敗。"""
+    for key in ("GRANTFLOW_SMTP_PORT", "GRANTFLOW_SMTP_TIMEOUT"):
+        env = _smtp_env(**{key: "inf"})
+        transport, notes = select_transport(env, remote_access=False, outbox_dir=tmp_path)
+        assert transport.name == "file" and any(key in note for note in notes)
+        with pytest.raises(ValueError, match=key):
+            select_transport(env, remote_access=True, outbox_dir=tmp_path)
+    # 超範圍數值夾到合法區間，不因一個打錯的埠令 smtp 整個不能用。
+    high, _notes = select_transport(_smtp_env(GRANTFLOW_SMTP_PORT="70000"),
+                                    remote_access=True, outbox_dir=tmp_path)
+    assert high.name == "smtp" and high.port == 65535
+    low, _notes = select_transport(_smtp_env(GRANTFLOW_SMTP_PORT="0"),
+                                   remote_access=True, outbox_dir=tmp_path)
+    assert low.port == 1
+    quick, _notes = select_transport(_smtp_env(GRANTFLOW_SMTP_TIMEOUT="0"),
+                                     remote_access=True, outbox_dir=tmp_path)
+    assert quick.timeout == 1
 
 
 def test_file_transport_rejects_malformed_notification(tmp_path):
