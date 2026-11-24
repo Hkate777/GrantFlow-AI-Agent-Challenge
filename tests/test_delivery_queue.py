@@ -1,9 +1,12 @@
 """通知佇列：schema、冪等、CAS 領取與狀態轉移。"""
 import json
+import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from kkg import delivery
+from kkg.notice import FakeTransport
 from kkg.storage import CaseStore
 
 
@@ -163,3 +166,158 @@ def test_stale_sending_is_reported(tmp_path):
         delivery.claim_notification(connection, row["id"], "2000-01-01T00:00:00+00:00")
         stale = delivery.stale_sending(connection, "2000-01-01T00:01:00+00:00")
         assert [item["id"] for item in stale] == [row["id"]]
+
+
+# Task 4：worker 單輪處理、退避與死信
+
+def _iso(offset_seconds=0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat()
+
+
+def _attempts(store, notification_id):
+    """嘗試表實際落地內容：序號、transport、結果。"""
+    with store.transaction() as connection:
+        return connection.execute(
+            "SELECT attempt_no, transport, outcome FROM notification_attempts "
+            "WHERE notification_id=? ORDER BY attempt_no", (notification_id,)).fetchall()
+
+
+def test_process_due_sends_and_records_attempt(tmp_path):
+    store = _store(tmp_path)
+    row = _insert(store)
+    events = []
+    results = delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(),
+                                   now=_iso(), on_event=lambda *args: events.append(args))
+    assert [item["outcome"] for item in results] == ["sent"]
+    assert results[0]["notification_id"] == row["id"]
+    assert results[0]["state"]["state"] == "sent"
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "sent" and saved["attempts"] == 1
+        attempts = connection.execute(
+            "SELECT outcome FROM notification_attempts WHERE notification_id=?", (row["id"],)).fetchall()
+    assert attempts == [("sent",)]
+    # on_event 契約（Task 6 的審計掛勾）：(case_id, action, detail, notification_id)
+    assert len(events) == 1
+    case_id, action, detail, notification_id = events[0]
+    assert (case_id, action, notification_id) == ("case-1", "notice_sent", row["id"])
+    assert "已寄出" in detail
+
+
+def test_process_due_retries_then_sends(tmp_path):
+    store = _store(tmp_path)
+    row = _insert(store)
+    transport = FakeTransport(["retryable", "sent"])
+    first = delivery.process_due(tmp_path / "cases.sqlite3", transport, now=_iso())
+    assert first[0]["outcome"] == "retryable"
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "retry_wait" and saved["attempts"] == 1
+        assert saved["next_attempt_at"] and saved["last_error"] == "fake:retryable"
+    second = delivery.process_due(tmp_path / "cases.sqlite3", transport,
+                                  now=_iso(3600))
+    assert second[0]["outcome"] == "sent"
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "sent" and saved["attempts"] == 2
+    assert _attempts(store, row["id"]) == [(1, "fake", "retryable"), (2, "fake", "sent")]
+
+
+def test_permanent_error_goes_dead_and_can_requeue(tmp_path):
+    store = _store(tmp_path)
+    row = _insert(store)
+    results = delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(["permanent"]),
+                                   now=_iso())
+    assert results[0]["outcome"] == "permanent"
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "dead" and saved["attempts"] == 1
+        assert saved["last_error"] == "fake:permanent"
+    with store.transaction(write=True) as connection:
+        assert delivery.requeue_notification(connection, row["id"], _iso()) is True
+        assert delivery.get_notification(connection, row["id"])["state"] == "queued"
+
+
+def test_max_attempts_marks_dead(tmp_path):
+    store = _store(tmp_path)
+    row = _insert(store)
+    transport = FakeTransport(["retryable"] * 2)
+    delivery.process_due(tmp_path / "cases.sqlite3", transport, now=_iso(),
+                         max_attempts=2)
+    delivery.process_due(tmp_path / "cases.sqlite3", transport, now=_iso(7200),
+                         max_attempts=2)
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "dead" and saved["attempts"] == 2
+    assert _attempts(store, row["id"]) == [(1, "fake", "retryable"), (2, "fake", "retryable")]
+
+
+def test_process_due_reclaims_stale_sending(tmp_path):
+    """sending 逾時（worker 中途消失）先回收為 retry_wait，再由同一輪重新領取寄出。"""
+    store = _store(tmp_path)
+    row = _insert(store)
+    with store.transaction(write=True) as connection:
+        assert delivery.claim_notification(connection, row["id"], "2000-01-01T00:00:00+00:00") is True
+        assert delivery.get_notification(connection, row["id"])["state"] == "sending"
+    results = delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(),
+                                   now=_iso(), send_timeout=60)
+    assert [item["outcome"] for item in results] == ["sent"]
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "sent" and saved["attempts"] == 1
+    assert _attempts(store, row["id"]) == [(1, "fake", "sent")]
+
+
+def test_process_due_skips_rows_that_cannot_be_claimed(monkeypatch, tmp_path):
+    """領取失敗（已被他人領走或已取消）時不得寄送、不得留下嘗試紀錄。"""
+    store = _store(tmp_path)
+    row = _insert(store)
+    transport = FakeTransport()
+    monkeypatch.setattr(delivery, "claim_notification", lambda *args, **kwargs: False)
+    results = delivery.process_due(tmp_path / "cases.sqlite3", transport, now=_iso())
+    assert results == [] and transport.messages == []
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "queued" and saved["attempts"] == 0
+    assert _attempts(store, row["id"]) == []
+
+
+def test_transport_exception_becomes_retryable(tmp_path):
+    """transport 若意外拋出，保守視為可重試，不讓例外中斷整輪。"""
+    store = _store(tmp_path)
+    row = _insert(store)
+
+    class Exploding:
+        name = "boom"
+
+        def send(self, notification, from_address):
+            raise OSError("連線中斷")
+
+    results = delivery.process_due(tmp_path / "cases.sqlite3", Exploding(), now=_iso())
+    assert [item["outcome"] for item in results] == ["retryable"]
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "retry_wait" and saved["attempts"] == 1
+        assert "transport 例外" in saved["last_error"]
+
+
+def test_worker_loop_survives_round_failure_and_stops(monkeypatch, tmp_path):
+    """run() 不得讓例外穿出迴圈：單輪失敗後仍持續下一輪，stop() 能結束執行緒。"""
+    rounds = []
+
+    def boom(*args, **kwargs):
+        rounds.append(1)
+        raise RuntimeError("模擬 worker 單輪失敗")
+
+    monkeypatch.setattr(delivery, "process_due", boom)
+    worker = delivery.DeliveryWorker(tmp_path / "cases.sqlite3", FakeTransport(), interval=0.01)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while len(rounds) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        worker.stop()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert len(rounds) >= 3
