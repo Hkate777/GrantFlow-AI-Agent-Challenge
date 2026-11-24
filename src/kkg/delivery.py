@@ -54,6 +54,9 @@ COLUMNS = ("id", "case_id", "decision_at", "rule_version", "state", "recipients_
            "next_attempt_at", "last_error", "owner", "created_by", "created_at",
            "updated_at", "sent_at", "cancelled_reason")
 
+# transport 允許回報的結果；其他值一律視為永久失敗（見 process_due）。
+OUTCOMES = ("sent", "retryable", "permanent")
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -251,19 +254,38 @@ def process_due(database: Path, transport, *, now: str | None = None,
 
     領取、嘗試紀錄與狀態轉移各是一個短交易，網絡呼叫落在交易之外：寄送可能長
     達數十秒，若含在交易內會讓 Web 端的寫入整段時間取不到鎖。代價是寄送途中
-    崩潰會留下 sending，由下一輪的 stale_sending 回收並標註「可能已寄出」。
+    崩潰會留下 sending，由下一輪的 stale_sending 回收：回收算一次嘗試（稽核列
+    的 transport 為 reclaim、結果可能已寄出），耗盡 max_attempts 即判死。
     """
     moment = now or _now()
     store = CaseStore(database)
     results: list[dict] = []
+    reclaim_events: list[tuple] = []
+    note = "傳送中斷，可能已寄出"
     with store.transaction(write=True) as connection:
         ensure_schema(connection)
         cutoff = (datetime.fromisoformat(moment) - timedelta(seconds=send_timeout)).isoformat()
         for stale in stale_sending(connection, cutoff):
-            # 逾時回收不重設計數：中斷的嘗試仍算一次，避免無限重寄。
-            mark_retry(connection, stale["id"], attempts=stale["attempts"],
-                       next_attempt_at=moment, error="傳送中斷，可能已寄出；安排重試")
+            # 中斷的寄送仍算一次嘗試：留下稽核列，再依剩餘次數重試或判死。次數必須
+            # 遞增（不可沿用原值），否則同一列中斷再多次也永遠到不了上限。
+            attempts = stale["attempts"] + 1
+            record_attempt(connection, stale["id"], attempt_no=attempts, transport="reclaim",
+                           started_at=stale["updated_at"], finished_at=moment,
+                           outcome="retryable", detail=note)
+            if attempts >= max_attempts:
+                mark_dead(connection, stale["id"], attempts=attempts, error=note)
+                reclaim_events.append((stale["case_id"], "notice_dead",
+                                       f"重試耗盡：{note}", stale["id"]))
+            else:
+                mark_retry(connection, stale["id"], attempts=attempts,
+                           next_attempt_at=moment, error=note)
+                reclaim_events.append((stale["case_id"], "notice_failed",
+                                       f"第 {attempts} 次失敗，稍後重試。", stale["id"]))
         due = due_notifications(connection, moment, limit=batch)
+    # 審計掛勾一律在交易提交後才呼叫：掛勾通常另開寫入交易（個案審計），若在
+    # BEGIN IMMEDIATE 內呼叫，它會等待自己持有的鎖直到逾時。
+    for event in reclaim_events:
+        _emit(on_event, event)
     for notification in due:
         attempt_no = notification["attempts"] + 1
         with store.transaction(write=True) as connection:
@@ -277,36 +299,51 @@ def process_due(database: Path, transport, *, now: str | None = None,
         except Exception as exc:                 # transport 不得拋出；保守轉可重試
             result = DeliveryResult("retryable", f"transport 例外：{str(exc)[:180]}")
         finished = _now()
+        outcome, detail = result.outcome, result.detail or ""
+        if outcome not in OUTCOMES:
+            # 未知結果大聲失敗：寧可判死交人工，也不默默重試（重送可能重複投遞）。
+            outcome, detail = "permanent", f"未知的傳送結果：{outcome}。{detail}"
         with store.transaction(write=True) as connection:
             record_attempt(connection, notification["id"], attempt_no=attempt_no,
                            transport=getattr(transport, "name", "unknown"),
                            started_at=started, finished_at=finished,
-                           outcome=result.outcome, detail=result.detail,
+                           outcome=outcome, detail=detail,
                            remote_ref=result.remote_ref)
-            if result.outcome == "sent":
+            if outcome == "sent":
                 mark_sent(connection, notification["id"], sent_at=finished,
                           attempts=attempt_no, remote_ref=result.remote_ref)
-                action, detail = "notice_sent", f"通知已寄出（{getattr(transport, 'name', '?')}）。"
-            elif result.outcome == "permanent":
+                action, message = "notice_sent", f"通知已寄出（{getattr(transport, 'name', '?')}）。"
+            elif outcome == "permanent":
                 mark_dead(connection, notification["id"], attempts=attempt_no,
-                          error=result.detail or "永久失敗")
-                action, detail = "notice_dead", f"通知永久失敗：{result.detail[:200]}"
+                          error=detail or "永久失敗")
+                action, message = "notice_dead", f"通知永久失敗：{detail[:200]}"
             elif attempt_no >= max_attempts:
                 mark_dead(connection, notification["id"], attempts=attempt_no,
-                          error=result.detail or "重試次數耗盡")
-                action, detail = "notice_dead", f"重試耗盡：{result.detail[:200]}"
+                          error=detail or "重試次數耗盡")
+                action, message = "notice_dead", f"重試耗盡：{detail[:200]}"
             else:
+                # 退避自本輪的邏輯時間起算（而非寄送完成時間）：排程只取決於
+                # 嘗試次數與參數，不受單次寄送耗時影響，行為可預期亦可測試。
                 delay = min(backoff_cap, backoff_base * (2 ** (attempt_no - 1)))
-                retry_at = (datetime.fromisoformat(finished)
+                retry_at = (datetime.fromisoformat(moment)
                             + timedelta(seconds=delay)).isoformat()
                 mark_retry(connection, notification["id"], attempts=attempt_no,
-                           next_attempt_at=retry_at, error=result.detail or "可重試錯誤")
-                action, detail = "notice_failed", f"第 {attempt_no} 次失敗，稍後重試。"
-        if on_event:
-            on_event(case_id, action, detail, notification["id"])
-        results.append({"notification_id": notification["id"], "outcome": result.outcome,
+                           next_attempt_at=retry_at, error=detail or "可重試錯誤")
+                action, message = "notice_failed", f"第 {attempt_no} 次失敗，稍後重試。"
+        _emit(on_event, (case_id, action, message, notification["id"]))
+        results.append({"notification_id": notification["id"], "outcome": outcome,
                         "state": get_notification_safe(store, notification["id"])})
     return results
+
+
+def _emit(on_event, event: tuple) -> None:
+    """呼叫審計掛勾並吞掉其例外：狀態已提交，掛勾失敗不得拖累同輪其他通知。"""
+    if not on_event:
+        return
+    try:
+        on_event(*event)
+    except Exception:
+        return
 
 
 def get_notification_safe(store: CaseStore, notification_id: str) -> dict:
@@ -316,7 +353,11 @@ def get_notification_safe(store: CaseStore, notification_id: str) -> dict:
 
 
 class DeliveryWorker(threading.Thread):
-    """背景 worker：每 interval 秒跑一輪 process_due，直到 stop() 被呼叫。"""
+    """背景 worker：每 interval 秒跑一輪 process_due，直到 stop() 被呼叫。
+
+    停止旗標命名為 `_stop_event`：`Thread` 自己有私有方法 `_stop`，在 3.11／3.12
+    的 `join()`／`is_alive()` 內會被呼叫，覆寫它會讓執行緒生命週期直接爆掉。
+    """
 
     def __init__(self, database: Path, transport, *, interval: float = 2.0,
                  on_event=None, from_address: str = "", **limits):
@@ -327,12 +368,12 @@ class DeliveryWorker(threading.Thread):
         self.on_event = on_event
         self.from_address = from_address
         self.limits = limits
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
 
     def run(self) -> None:
         # 單輪失敗（資料庫忙碌、審計寫入失敗等）只跳過該輪：worker 執行緒一旦
         # 因例外結束，通知佇列就再也不會前進，且外部無從得知。
-        while not self._stop.wait(self.interval):
+        while not self._stop_event.wait(self.interval):
             try:
                 process_due(self.database, self.transport, on_event=self.on_event,
                             from_address=self.from_address, **self.limits)
@@ -340,4 +381,4 @@ class DeliveryWorker(threading.Thread):
                 continue
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()

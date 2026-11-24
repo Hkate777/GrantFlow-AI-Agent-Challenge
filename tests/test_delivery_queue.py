@@ -253,19 +253,96 @@ def test_max_attempts_marks_dead(tmp_path):
 
 
 def test_process_due_reclaims_stale_sending(tmp_path):
-    """sending 逾時（worker 中途消失）先回收為 retry_wait，再由同一輪重新領取寄出。"""
+    """sending 逾時（worker 中途消失）先記一次中斷嘗試並回收，再由同一輪重新領取寄出。"""
     store = _store(tmp_path)
     row = _insert(store)
     with store.transaction(write=True) as connection:
         assert delivery.claim_notification(connection, row["id"], "2000-01-01T00:00:00+00:00") is True
         assert delivery.get_notification(connection, row["id"])["state"] == "sending"
-    results = delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(),
-                                   now=_iso(), send_timeout=60)
+    events = []
+    results = delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(), now=_iso(),
+                                   send_timeout=60, on_event=lambda *args: events.append(args))
     assert [item["outcome"] for item in results] == ["sent"]
     with store.transaction() as connection:
         saved = delivery.get_notification(connection, row["id"])
-        assert saved["state"] == "sent" and saved["attempts"] == 1
-    assert _attempts(store, row["id"]) == [(1, "fake", "sent")]
+        assert saved["state"] == "sent" and saved["attempts"] == 2   # 中斷算一次 ＋ 本次成功
+        assert saved["last_error"] is None
+        reclaim = connection.execute(
+            "SELECT detail FROM notification_attempts WHERE notification_id=? "
+            "AND transport='reclaim'", (row["id"],)).fetchone()
+    assert reclaim == ("傳送中斷，可能已寄出",)
+    assert _attempts(store, row["id"]) == [(1, "reclaim", "retryable"), (2, "fake", "sent")]
+    assert [args[1] for args in events] == ["notice_failed", "notice_sent"]
+
+
+def test_reclaim_counts_towards_max_attempts(tmp_path):
+    """中斷也耗用重試次數：達到上限即判死，這一輪不再重寄。"""
+    store = _store(tmp_path)
+    row = _insert(store)
+    with store.transaction(write=True) as connection:
+        assert delivery.claim_notification(connection, row["id"], "2000-01-01T00:00:00+00:00") is True
+    transport = FakeTransport()
+    results = delivery.process_due(tmp_path / "cases.sqlite3", transport, now=_iso(),
+                                   send_timeout=60, max_attempts=1)
+    assert results == [] and transport.messages == []
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "dead" and saved["attempts"] == 1
+        assert "可能已寄出" in saved["last_error"]
+    assert _attempts(store, row["id"]) == [(1, "reclaim", "retryable")]
+
+
+def test_on_event_failure_does_not_abort_round(tmp_path):
+    """審計掛勾拋例外不得拖累同輪其他通知：兩列都要處理，第二列照樣寄出。"""
+    store = _store(tmp_path)
+    first = _insert(store, "k1")
+    second = _insert(store, "k2")
+    calls = []
+
+    def flaky(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("審計寫入失敗")
+
+    transport = FakeTransport()
+    results = delivery.process_due(tmp_path / "cases.sqlite3", transport, now=_iso(),
+                                   on_event=flaky)
+    assert len(results) == 2 and len(transport.messages) == 2
+    assert len(calls) == 2
+    with store.transaction() as connection:
+        assert delivery.get_notification(connection, first["id"])["state"] == "sent"
+        assert delivery.get_notification(connection, second["id"])["state"] == "sent"
+
+
+def test_unknown_outcome_is_permanent(tmp_path):
+    """transport 回報規格外的結果時大聲失敗（判死待人工），不默默重試。"""
+    store = _store(tmp_path)
+    row = _insert(store)
+    results = delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(["weird"]),
+                                   now=_iso())
+    assert [item["outcome"] for item in results] == ["permanent"]
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "dead" and saved["attempts"] == 1
+        assert "weird" in saved["last_error"]
+    assert _attempts(store, row["id"]) == [(1, "fake", "permanent")]
+
+
+def test_backoff_schedule_and_cap(tmp_path):
+    """退避自本輪的 now 起算：預設 30 秒，超過上限則以 cap 為準。"""
+    store = _store(tmp_path)
+    row = _insert(store)
+    moment = _iso()
+    delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(["retryable"]), now=moment)
+    with store.transaction() as connection:
+        first = delivery.get_notification(connection, row["id"])["next_attempt_at"]
+    assert first == (datetime.fromisoformat(moment) + timedelta(seconds=30)).isoformat()
+    later = _iso(3600)
+    delivery.process_due(tmp_path / "cases.sqlite3", FakeTransport(["retryable"]), now=later,
+                         backoff_base=10, backoff_cap=15)
+    with store.transaction() as connection:
+        second = delivery.get_notification(connection, row["id"])["next_attempt_at"]
+    assert second == (datetime.fromisoformat(later) + timedelta(seconds=15)).isoformat()
 
 
 def test_process_due_skips_rows_that_cannot_be_claimed(monkeypatch, tmp_path):
@@ -299,6 +376,39 @@ def test_transport_exception_becomes_retryable(tmp_path):
         saved = delivery.get_notification(connection, row["id"])
         assert saved["state"] == "retry_wait" and saved["attempts"] == 1
         assert "transport 例外" in saved["last_error"]
+
+
+def test_worker_starts_and_stops_cleanly(tmp_path):
+    """真實執行緒生命週期：start → stop → join；停止旗標不得覆寫 Thread._stop。"""
+    worker = delivery.DeliveryWorker(tmp_path / "cases.sqlite3", FakeTransport(), interval=0.01)
+    worker.start()
+    worker.stop()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+
+
+def test_worker_thread_sends_queued_notification(tmp_path):
+    """背景執行緒實際跑一輪：排隊中的通知只寄一次並轉為 sent。"""
+    store = _store(tmp_path)
+    row = _insert(store)
+    transport = FakeTransport()
+    worker = delivery.DeliveryWorker(tmp_path / "cases.sqlite3", transport, interval=0.05)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with store.transaction() as connection:
+                if delivery.get_notification(connection, row["id"])["state"] == "sent":
+                    break
+            time.sleep(0.02)
+    finally:
+        worker.stop()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert len(transport.messages) == 1
+    with store.transaction() as connection:
+        saved = delivery.get_notification(connection, row["id"])
+        assert saved["state"] == "sent" and saved["attempts"] == 1
 
 
 def test_worker_loop_survives_round_failure_and_stops(monkeypatch, tmp_path):
