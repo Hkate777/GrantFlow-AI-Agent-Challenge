@@ -415,3 +415,34 @@ def test_notice_worker_lifespan_starts_and_stops(tmp_path, monkeypatch, capsys):
         assert worker is not None and worker.is_alive()
     worker.join(10)
     assert not worker.is_alive()
+
+
+def test_worker_script_imports_and_dry_runs(tmp_path, monkeypatch):
+    """獨立 worker 腳本可 import 並對空資料庫乾跑；--transport file 不依環境挑選。
+
+    外殼若已設 ``GRANTFLOW_NOTICE_TRANSPORT=smtp`` 與 ``GRANTFLOW_OUTBOUND=1``，一次冒煙
+    就可能真的寄信給申請人：故把 select_transport 換成「一叫即失敗」，證明 --transport
+    file 完全不查環境（Task 8 的 E2E 亦按同一原則固定 file）。
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "notice_worker", BASE / "scripts" / "notice_worker.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("--transport file 不得依環境挑選 transport")
+
+    monkeypatch.setenv("GRANTFLOW_NOTICE_TRANSPORT", "smtp")
+    monkeypatch.setenv("GRANTFLOW_OUTBOUND", "1")
+    monkeypatch.setenv("GRANTFLOW_SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("GRANTFLOW_NOTICE_FROM", "grants@example.test")
+    monkeypatch.setattr(module, "select_transport", _boom)
+
+    database = tmp_path / "cases.sqlite3"
+    outbox = tmp_path / "outbox"
+    code = module.main(["--db", str(database), "--once", "--transport", "file",
+                        "--outbox", str(outbox)])
+    assert code == 0
+    assert database.exists()                      # 乾跑也要建表，佇列頁才查得到
+    assert not list(outbox.glob("*.eml"))         # 空佇列不應寫出任何郵件
