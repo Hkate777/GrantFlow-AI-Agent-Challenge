@@ -43,6 +43,7 @@ const queues = [
 const tabs = {
   overview: "個案資料",
   review: "評審與批核",
+  notice: "通知與派發",
   trace: "可追溯",
   project: "項目管理",
   audit: "操作紀錄",
@@ -232,7 +233,7 @@ function safeDecode(text) {
 function readRoute() {
   const [view, key] = location.hash.slice(2).split("/");
   if (view === "case" && key) return { view, id: safeDecode(key) };
-  if (view === "new" || view === "mail") return { view };
+  if (view === "new" || view === "mail" || view === "notices") return { view };
   return { view: "list", queue: queues.some((queue) => queue.key === key) ? key : "all" };
 }
 
@@ -300,7 +301,14 @@ function renderRail() {
     }
     return anchor;
   });
-  rail.replaceChildren(el("span", "rail-label", "個案進度"), ...links);
+  const nodes = [el("span", "rail-label", "個案進度"), ...links];
+  // P1-07：通知含申請人聯絡方式與結果內容，reviewer／finance 連入口都不該見（服務端同為硬閘）。
+  if (canDispatchNotice()) {
+    const noticeLink = link("通知派發", "#/notices", "rail-link", "mail");
+    if (state.route?.view === "notices") noticeLink.setAttribute("aria-current", "page");
+    nodes.push(el("span", "rail-label", "營運"), noticeLink);
+  }
+  rail.replaceChildren(...nodes);
   rail.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
@@ -311,6 +319,12 @@ function renderBreadcrumbs() {
     const label = el("span", "", "個案登記冊");
     label.setAttribute("aria-current", "page");
     breadcrumbs.replaceChildren(label);
+    return;
+  }
+  if (view === "notices") {
+    const page = el("span", "", "通知派發");
+    page.setAttribute("aria-current", "page");
+    breadcrumbs.replaceChildren(home, icon("right"), page);
     return;
   }
   const label = view === "case" ? state.activeCase?.app_id || "個案資料" : view === "new" ? "新增申請" : "匯入電郵";
@@ -578,6 +592,8 @@ const canBulkScore = () => !state.me || state.me.role === "admin";          // �
 const canResolveCase = () => !state.me || ["operator", "admin"].includes(state.me.role);
 const canSignDecision = () => !state.me || ["approver", "admin"].includes(state.me.role);
 const canManageAssign = () => !state.me || ["operator", "admin"].includes(state.me.role);
+// 通知派發（P1-07）：通知含申請人聯絡方式與結果內容，服務端 ROLE_NOTICE 為硬閘。
+const canDispatchNotice = () => !state.me || ["operator", "approver", "admin"].includes(state.me.role);
 
 const assignmentStatusLabels = { assigned: "已指派", declared: "已申報無衝突", submitted: "已評分", recused: "已迴避" };
 
@@ -906,6 +922,202 @@ function auditView(record) {
     el("span", "block-text", valueText(entry.detail))])) : el("p", "muted", "未有操作紀錄。"));
 }
 
+// ---------- P1-07/P1-08：個案「通知與派發」分頁、派發佇列與批次預覽 ----------
+
+const noticeLabels = {
+  queued: ["排隊中", ""], sending: ["發送中", ""], sent: ["已寄出", "success"],
+  retry_wait: ["重試中", "warning"], dead: ["死信", "error"],
+  bounced: ["已退信", "error"], cancelled: ["已取消", ""],
+};
+
+function noticeStatusBadge(state) {
+  const [label, tone] = noticeLabels[state] || [state, ""];
+  return badge(label, tone);
+}
+
+function recipientText(recipients, kind) {
+  return (recipients || []).filter((row) => row.kind === kind).map((row) => row.address).join("、");
+}
+
+async function noticeView(record) {
+  const holder = el("div", "stack");
+  try {
+    const data = await api(`${casePath(record.id)}/notifications`);
+    const items = data.items || [];
+    holder.append(
+      panel("通知與派發",
+        el("div", "stack",
+          el("p", "hint",
+            "正式通知只會發給申請人電郵與計劃副本；本機示範為檔案型 outbox，不會對外寄出。"),
+          items.length ? table(
+            [["建立時間", "number"], ["狀態", ""], ["主旨", ""], ["嘗試", "number"], ["操作", ""]],
+            items.map((row) => [
+              timeText(row.created_at), noticeStatusBadge(row.state),
+              valueText(row.subject), numberText(row.attempts),
+              el("div", "actions",
+                // 重送：死信、已取消與已登記退信都可重排（與服務端 requeue 的可重排狀態一致）。
+                ["dead", "cancelled", "bounced"].includes(row.state)
+                  ? button("重送", () => noticeAction(record, row.id, "retry", holder)) : null,
+                row.state === "sent" || row.state === "dead"
+                  ? button("登記退信", () => noticeReason(record, row.id, "bounce", holder)) : null,
+                ["queued", "retry_wait"].includes(row.state)
+                  ? button("取消", () => noticeReason(record, row.id, "cancel", holder)) : null),
+            ]))
+            : el("p", "muted", "尚未派發。"),
+          button("預覽並派發", () => previewNotice(record, holder), "primary"))));
+  } catch (error) {
+    holder.append(messageBox(error.message, "error"));
+  }
+  return holder;
+}
+
+async function previewNotice(record, holder) {
+  try {
+    const data = await api(`${casePath(record.id)}/notice-preview`);
+    const draft = data.draft || { recipients: [], subject: "", body: "" };
+    const blockers = data.blockers || [];
+    const previewPanel = panel("派發預覽",
+      el("div", "stack",
+        pairs([
+          ["收件人", recipientText(draft.recipients, "applicant")],
+          ["副本", recipientText(draft.recipients, "cc")],
+          ["主旨", draft.subject],
+        ], "assessment-totals"),
+        blockers.length ? messageBox(blockers.join("；"), "error") : null,
+        blockers.length ? null : el("p", "block-text", draft.body),
+        blockers.length ? null : button("確認派發", () => confirmNotice(record, holder), "primary")));
+    holder.replaceChildren(previewPanel);
+  } catch (error) {
+    holder.replaceChildren(messageBox(error.message, "error"));
+  }
+}
+
+async function confirmNotice(record, holder) {
+  try {
+    const data = await jsonRequest(`${casePath(record.id)}/notifications`, "POST", {});
+    notices.replaceChildren(messageBox(
+      data.created ? "通知已排入派發佇列。" : "同一份通知已在佇列中，未重複建立。", "success"));
+    holder.replaceChildren(await noticeView(record));
+  } catch (error) {
+    notices.replaceChildren(messageBox(error.message, "error"));
+  }
+}
+
+async function noticeAction(record, id, action, holder) {
+  try {
+    await jsonRequest(`/api/notifications/${encodeURIComponent(id)}/${action}`, "POST", {});
+    notices.replaceChildren(messageBox("通知已更新。", "success"));
+    holder.replaceChildren(await noticeView(record));
+  } catch (error) {
+    notices.replaceChildren(messageBox(error.message, "error"));
+  }
+}
+
+async function noticeReason(record, id, action, holder) {
+  const reason = input("textarea", "", { required: true });
+  const label = action === "bounce" ? "退信原因" : "取消原因";
+  const form = panel(action === "bounce" ? "登記退信" : "取消通知",
+    el("div", "stack",
+      field(label, reason),
+      el("div", "actions",
+        button("返回", () => { holder.replaceChildren(); noticeView(record).then((node) => holder.append(node)); }, "secondary"),
+        button("確認", async () => {
+          // 原因不得為空白：服務端只擋長度，空白字串會落到業務層錯誤。
+          if (!reason.value.trim()) {
+            notices.replaceChildren(messageBox(`請填寫${label}。`, "error"));
+            reason.focus();
+            return;
+          }
+          try {
+            await jsonRequest(`/api/notifications/${encodeURIComponent(id)}/${action}`, "POST",
+              { reason: reason.value.trim() });
+            notices.replaceChildren(messageBox("通知已更新。", "success"));
+            holder.replaceChildren(await noticeView(record));
+          } catch (error) {
+            notices.replaceChildren(messageBox(error.message, "error"));
+          }
+        }, "primary"))));
+  holder.replaceChildren(form);
+}
+
+async function renderNotices() {
+  const route = state.route;
+  show(viewTitle("通知派發", "已簽發個案在此核對收件人與內容後派發。",
+    button("重新載入", () => renderNotices(), "secondary")),
+    el("p", "loading-label", "正在載入待派發個案…"));
+  try {
+    // 通知端點在首見資料庫時會惰性建表（ensure_schema 走 DDL）：兩支 GET 並行會撞上
+    // SQLite「database is locked」（回應 500），因此依序讀取。
+    const pending = await api("/api/notifications/pending");
+    const records = await api("/api/notifications?limit=50");
+    if (state.route !== route) return;            // 載入期間已切換頁面：不要覆寫當前畫面
+    const selected = new Set();
+    const rows = (pending.items || []).map((row) => {
+      const check = input("checkbox");
+      check.setAttribute("aria-label", `選取 ${row.app_id}`);
+      check.addEventListener("change", () => {
+        if (check.checked) selected.add(row.case_id); else selected.delete(row.case_id);
+      });
+      return [check, valueText(row.app_id), valueText(row.title),
+        valueText(row.applicant), timeText(row.decided_at)];
+    });
+    const pendingTable = rows.length
+      ? table([["選取", ""], ["申請編號", ""], ["項目", ""], ["申請人", ""], ["簽發時間", "number"]], rows)
+      : el("p", "muted", "沒有待派發的個案。");
+    const history = (records.items || []).length
+      ? table([["建立時間", "number"], ["申請編號", ""], ["狀態", ""], ["主旨", ""], ["嘗試", "number"]],
+        records.items.map((row) => [timeText(row.created_at), valueText(String(row.case_id || "").slice(0, 8)),
+          noticeStatusBadge(row.state), valueText(row.subject), numberText(row.attempts)]))
+      : el("p", "muted", "尚無派發記錄。");
+    show(viewTitle("通知派發", "已簽發個案在此核對收件人與內容後派發。",
+      el("div", "actions",
+        button("重新載入", () => renderNotices(), "secondary"),
+        button("批次預覽", () => batchPreview([...selected]), "primary"))),
+      panel("待派發", pendingTable),
+      panel("最近派發記錄", history));
+  } catch (error) {
+    if (state.route !== route) return;
+    show(messageBox(error.message, "error"));
+  }
+}
+
+async function batchPreview(caseIds) {
+  if (!caseIds.length) {
+    notices.replaceChildren(messageBox("請先選取至少一宗個案。", "error"));
+    return;
+  }
+  try {
+    const data = await jsonRequest("/api/notifications/preview", "POST", { case_ids: caseIds });
+    // 逐案以 blockers 判斷可否派發：blocked 列可能仍帶 status "ok"，一律只看 blockers。
+    const cards = (data.results || []).map((item) => {
+      const blockers = item.blockers || [];
+      const draft = item.draft || { recipients: [], subject: "", body: "" };
+      return panel(`${item.app_id || item.case_id} · ${draft.subject || "無法預覽"}`,
+        el("div", "stack",
+          pairs([
+            ["收件人", recipientText(draft.recipients, "applicant")],
+            ["副本", recipientText(draft.recipients, "cc")],
+          ], "assessment-totals"),
+          blockers.length ? messageBox(blockers.join("；"), "error") : el("p", "block-text", draft.body)));
+    });
+    const confirm = button("確認派發", async () => {
+      try {
+        const result = await jsonRequest("/api/notifications/dispatch", "POST", { case_ids: caseIds });
+        const summary = (result.results || []).map((item) => `${String(item.case_id || "").slice(0, 8)}：${
+          { created: "已排入佇列", duplicate: "已存在，未重複", blocked: "已阻斷" }[item.status] || item.status}`).join("；");
+        notices.replaceChildren(messageBox(summary, "success"));
+        renderNotices();
+      } catch (error) {
+        notices.replaceChildren(messageBox(error.message, "error"));
+      }
+    }, "primary");
+    show(viewTitle("批次派發預覽", "逐案核對後確認；已存在者不會重複建立。", confirm),
+      el("div", "stack", ...cards));
+  } catch (error) {
+    notices.replaceChildren(messageBox(error.message, "error"));
+  }
+}
+
 function renderCase(focus = false) {
   const record = state.activeCase;
   const program = programFor(record.program_id);
@@ -924,7 +1136,11 @@ function renderCase(focus = false) {
   const tabsList = el("div", "tabs");
   tabsList.setAttribute("role", "tablist");
   tabsList.setAttribute("aria-label", "個案分頁");
-  const keys = Object.keys(tabs);
+  // 通知分頁按角色過濾：reviewer／finance 看不到派發入口；已選分頁若不可用則回退總覽。
+  const availableTabs = Object.fromEntries(
+    Object.entries(tabs).filter(([key]) => key !== "notice" || canDispatchNotice()));
+  if (!availableTabs[state.tab]) state.tab = "overview";
+  const keys = Object.keys(availableTabs);
   function selectTab(key) {
     state.tab = key;
     state.editor = null;
@@ -932,7 +1148,7 @@ function renderCase(focus = false) {
     document.getElementById(`case-tab-${key}`).focus();
   }
   for (const key of keys) {
-    const control = button(tabs[key], () => selectTab(key));
+    const control = button(availableTabs[key], () => selectTab(key));
     control.className = "tab";
     control.id = `case-tab-${key}`;
     control.setAttribute("role", "tab");
@@ -946,7 +1162,7 @@ function renderCase(focus = false) {
     const next = { ArrowLeft: (at + keys.length - 1) % keys.length, ArrowRight: (at + 1) % keys.length, Home: 0, End: keys.length - 1 }[event.key];
     if (next !== undefined) { event.preventDefault(); selectTab(keys[next]); }
   });
-  const views = { overview: overviewView, review: reviewView, trace: traceabilityView,
+  const views = { overview: overviewView, review: reviewView, notice: noticeView, trace: traceabilityView,
     project: projectView, audit: auditView };
   const tab = state.tab;
   const view = views[tab](record, program);
@@ -1330,6 +1546,11 @@ function navigate(focus = true) {
   if (focus) window.scrollTo(0, 0);
   if (route.view === "case") {
     loadCase(route.id, focus);
+    return;
+  }
+  if (route.view === "notices") {
+    renderNotices();
+    if (focus) content.focus();
     return;
   }
   if (route.view === "mail") renderMail();
