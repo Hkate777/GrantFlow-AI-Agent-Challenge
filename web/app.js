@@ -939,11 +939,16 @@ function recipientText(recipients, kind) {
   return (recipients || []).filter((row) => row.kind === kind).map((row) => row.address).join("、");
 }
 
-async function noticeView(record) {
-  const holder = el("div", "stack");
+// container 有值時就地重繪（「重新載入」與各操作後回到清單都在同一個節點內，不會層層嵌套）。
+async function noticeView(record, container = null) {
+  const holder = container || el("div", "stack");
+  // 與服務端 build_draft 的簽發判定一致：有簽發記錄且有時間才可派發。
+  const signed = Boolean(record.decision?.at);
+  if (container) holder.replaceChildren(el("p", "loading-label", "正在載入通知記錄…"));
   try {
     const data = await api(`${casePath(record.id)}/notifications`);
     const items = data.items || [];
+    holder.replaceChildren();
     holder.append(
       panel("通知與派發",
         el("div", "stack",
@@ -964,9 +969,14 @@ async function noticeView(record) {
                   ? button("取消", () => noticeReason(record, row.id, "cancel", holder)) : null),
             ]))
             : el("p", "muted", "尚未派發。"),
-          button("預覽並派發", () => previewNotice(record, holder), "primary"))));
+          // 未簽發就沒有可派發的草稿：先講清楚，不給一按即 409 的按鈕。
+          signed ? button("預覽並派發", () => previewNotice(record, holder), "primary")
+            : el("p", "hint", "個案簽署後才能派發。")),
+        // 背景 worker 非同步寄送：就地重新整理即可看到最新的寄出／重試狀態。
+        button("重新載入", () => noticeView(record, holder), "secondary")));
   } catch (error) {
-    holder.append(messageBox(error.message, "error"));
+    holder.replaceChildren(messageBox(error.message, "error",
+      button("重試", () => noticeView(record, holder))));
   }
   return holder;
 }
@@ -985,7 +995,9 @@ async function previewNotice(record, holder) {
         ], "assessment-totals"),
         blockers.length ? messageBox(blockers.join("；"), "error") : null,
         blockers.length ? null : el("p", "block-text", draft.body),
-        blockers.length ? null : button("確認派發", () => confirmNotice(record, holder), "primary")));
+        el("div", "actions",
+          button("返回", () => noticeView(record, holder), "secondary"),
+          blockers.length ? null : button("確認派發", () => confirmNotice(record, holder), "primary"))));
     holder.replaceChildren(previewPanel);
   } catch (error) {
     holder.replaceChildren(messageBox(error.message, "error"));
@@ -997,7 +1009,7 @@ async function confirmNotice(record, holder) {
     const data = await jsonRequest(`${casePath(record.id)}/notifications`, "POST", {});
     notices.replaceChildren(messageBox(
       data.created ? "通知已排入派發佇列。" : "同一份通知已在佇列中，未重複建立。", "success"));
-    holder.replaceChildren(await noticeView(record));
+    await noticeView(record, holder);
   } catch (error) {
     notices.replaceChildren(messageBox(error.message, "error"));
   }
@@ -1007,7 +1019,7 @@ async function noticeAction(record, id, action, holder) {
   try {
     await jsonRequest(`/api/notifications/${encodeURIComponent(id)}/${action}`, "POST", {});
     notices.replaceChildren(messageBox("通知已更新。", "success"));
-    holder.replaceChildren(await noticeView(record));
+    await noticeView(record, holder);
   } catch (error) {
     notices.replaceChildren(messageBox(error.message, "error"));
   }
@@ -1020,7 +1032,7 @@ async function noticeReason(record, id, action, holder) {
     el("div", "stack",
       field(label, reason),
       el("div", "actions",
-        button("返回", () => { holder.replaceChildren(); noticeView(record).then((node) => holder.append(node)); }, "secondary"),
+        button("返回", () => noticeView(record, holder), "secondary"),
         button("確認", async () => {
           // 原因不得為空白：服務端只擋長度，空白字串會落到業務層錯誤。
           if (!reason.value.trim()) {
@@ -1032,7 +1044,7 @@ async function noticeReason(record, id, action, holder) {
             await jsonRequest(`/api/notifications/${encodeURIComponent(id)}/${action}`, "POST",
               { reason: reason.value.trim() });
             notices.replaceChildren(messageBox("通知已更新。", "success"));
-            holder.replaceChildren(await noticeView(record));
+            await noticeView(record, holder);
           } catch (error) {
             notices.replaceChildren(messageBox(error.message, "error"));
           }
@@ -1046,10 +1058,10 @@ async function renderNotices() {
     button("重新載入", () => renderNotices(), "secondary")),
     el("p", "loading-label", "正在載入待派發個案…"));
   try {
-    // 通知端點在首見資料庫時會惰性建表（ensure_schema 走 DDL）：兩支 GET 並行會撞上
-    // SQLite「database is locked」（回應 500），因此依序讀取。
-    const pending = await api("/api/notifications/pending");
-    const records = await api("/api/notifications?limit=50");
+    // 兩支佇列查詢可並行：通知資料表由 create_app 在啟動時建好，讀取路徑不再執行 DDL，
+    // 不會出現「database is locked」。
+    const [pending, records] = await Promise.all([
+      api("/api/notifications/pending"), api("/api/notifications?limit=50")]);
     if (state.route !== route) return;            // 載入期間已切換頁面：不要覆寫當前畫面
     const selected = new Set();
     const rows = (pending.items || []).map((row) => {
@@ -1162,8 +1174,9 @@ function renderCase(focus = false) {
     const next = { ArrowLeft: (at + keys.length - 1) % keys.length, ArrowRight: (at + 1) % keys.length, Home: 0, End: keys.length - 1 }[event.key];
     if (next !== undefined) { event.preventDefault(); selectTab(keys[next]); }
   });
-  const views = { overview: overviewView, review: reviewView, notice: noticeView, trace: traceabilityView,
-    project: projectView, audit: auditView };
+  // noticeView 的第二個參數是「就地重繪」的容器；分頁渲染只傳個案，避免把 program 當容器。
+  const views = { overview: overviewView, review: reviewView, notice: (item) => noticeView(item),
+    trace: traceabilityView, project: projectView, audit: auditView };
   const tab = state.tab;
   const view = views[tab](record, program);
   const pending = view && typeof view.then === "function";
