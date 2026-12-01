@@ -632,9 +632,12 @@ def test_disabled_worker_ignores_unparsable_numeric_env(tmp_path):
         "    assert client.get('/healthz').status_code == 200\n"
         "print('served')\n")
     done = subprocess.run([sys.executable, "-c", script], cwd=BASE, env=env,
-                          capture_output=True, text=True, timeout=120)
-    assert done.returncode == 0, done.stderr
-    assert "served" in done.stdout
+                          capture_output=True, encoding="utf-8", errors="replace",
+                          timeout=120)
+    # 子行程會印出中文啟動訊息：用 locale（Windows 常為 gbk）解 UTF-8 會令
+    # stdout 變 None（reader 執行緒解碼失敗），故上面明示 UTF-8 並容錯。
+    assert done.returncode == 0, done.stderr or ""
+    assert "served" in (done.stdout or "")
 
 
 def test_notice_worker_limits_clamp_bad_numeric_env(tmp_path, monkeypatch):
