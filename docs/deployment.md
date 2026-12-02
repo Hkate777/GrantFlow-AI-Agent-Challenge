@@ -22,6 +22,17 @@
 | `GRANTFLOW_HOST` | 監聽地址 | `127.0.0.1` |
 | `GRANTFLOW_PORT` | 監聽埠 | `8000` |
 | `GRANTFLOW_DB` | 個案資料庫路徑 | `output/grantflow.sqlite3` |
+| `GRANTFLOW_OIDC_ISSUER` | 機構 IdP 的 issuer（必須 `https`；本機迴環可用 `http`） | 空（未配置即不啟用 SSO） |
+| `GRANTFLOW_OIDC_CLIENT_ID` | OIDC 客戶端 ID | 空 |
+| `GRANTFLOW_OIDC_CLIENT_SECRET` | OIDC 客戶端密鑰（機密客戶端用；只從環境變數讀取，不落盤、不進日誌） | 空 |
+| `GRANTFLOW_OIDC_REDIRECT_URI` | 回調地址，須與 IdP 註冊值完全一致，結尾為 `/auth/oidc/callback` | 空 |
+| `GRANTFLOW_OIDC_SCOPES` | 授權範圍（需含 `openid`） | `openid profile email` |
+| `GRANTFLOW_OIDC_ALLOW_HS256` | `1`／`true` 才允許 HS256 驗簽；**僅供測試**，生產須 RS256／ES256 | 空（關閉） |
+| `GRANTFLOW_SESSION_SECRET` | OIDC state Cookie 的簽名密鑰，**至少 32 字元**；遠端／多 worker 必須明確設定 | 空（本機隨機產生，重啟即失效） |
+| `GRANTFLOW_SESSION_IDLE_HOURS` | 工作階段閒置期限（小時，隨活動滑動） | `8` |
+| `GRANTFLOW_SESSION_ABSOLUTE_HOURS` | 工作階段絕對期限（小時，自建立起算、不隨活動延長） | `12` |
+| `GRANTFLOW_ALLOW_LOCAL_LOGIN` | 遠端模式允許本地口令登入（`/api/auth/login`）；只供尚未遷移到 OIDC 的舊部署 | 空（遠端關閉） |
+| `GRANTFLOW_ALLOW_LOCAL_ADMIN` | 允許**非迴圈**來源使用 admin Basic 應急登入；預設只限本機 | 空（關閉） |
 | `GRANTFLOW_BOOTSTRAP_PASSWORD` | 首次啟動的管理員口令；留空即隨機產生並列印一次 | 空 |
 | `GRANTFLOW_VAULT_PASS` | 加密密鑰環主口令；不設定則無法讀取已存憑據 | 空 |
 | `GRANTFLOW_ALLOWED_HOSTS` | Host 白名單，以逗號分隔；`*` 表示不限制（不建議正式使用） | `127.0.0.1,localhost,testserver` |
@@ -62,6 +73,49 @@
 **遠端模式設定錯誤會啟動即失敗**：`GRANTFLOW_HOST` 非 loopback（即遠端／容器部署）時，若要求 smtp 但 `GRANTFLOW_OUTBOUND` 未設、缺 host／from，或 `_PORT`／`_TIMEOUT` 無法解析，`create_app` 會直接拋出 `ValueError` 而不啟動——避免「以為已對外寄信」。本機模式則回落 file transport，並在啟動日誌逐行印出原因。
 
 outbox 目錄含申請人電郵與結果正文（明文 PII）：部署時請把 `GRANTFLOW_OUTBOX_DIR` 指到只有服務賬號可讀寫的位置，納入備份與保留政策，**不要**放在公開靜態目錄或版本庫內。多實例部署時，只在一個實例設 `GRANTFLOW_WORKER=1`，其餘設 `0`——同一列不會被同時寄出（領取為條件式更新），但多個 worker 只會加重 SQLite 寫鎖競爭，且崩潰回收要等 `GRANTFLOW_NOTICE_SEND_TIMEOUT`。投遞語義是「至少一次」：寄送途中崩潰或逾時回收後重試，收件人可能收到重複通知；退信（DSN）不會自動回流，須由操作員在佇列頁「登記退信」後再「重送」。
+
+## 二之二、機構單一登入（OIDC）與工作階段
+
+企業採購與安全審查最先看的三件事是「誰能登入、誰能看到哪個計劃、事後能否證明記錄未被改動」。遠端部署請一律使用機構 IdP：
+
+```bash
+export GRANTFLOW_OIDC_ISSUER=https://login.example.edu.hk/tenant-id/v2.0
+export GRANTFLOW_OIDC_CLIENT_ID=<應用程式（客戶端）ID>
+export GRANTFLOW_OIDC_CLIENT_SECRET=<客戶端密鑰>          # 只從環境／密鑰管理服務注入
+export GRANTFLOW_OIDC_REDIRECT_URI=https://grantflow.example.edu.hk/auth/oidc/callback
+export GRANTFLOW_SESSION_SECRET=<至少 32 字元的隨機值>     # 多 worker 或重啟後仍要保留登入就必須設定
+```
+
+- **失敗即拒絕啟動**：只要設定了任何一個 `GRANTFLOW_OIDC_*`，遠端模式在設定不完整或 issuer 非 https 時直接拒絕啟動（避免一個錯字悄悄退回本地口令登入）；本機模式只警示並停用 SSO。
+- **登入流程**：`GET /login` → `GET /auth/oidc/login`（state／nonce／PKCE，10 分鐘一次性簽名 Cookie）→ IdP → `GET /auth/oidc/callback` 驗簽並按 `sub`（次選已驗證 `email`）關聯**預配賬號**；未預配一律 403 並記 `login_denied`，不自動建號。因此上線前必須先在 `auth.sqlite3` 建立賬號並填好 `email`（首次登入會按已驗證電郵關聯並寫回 `oidc_subject`），或由運維以 `AuthStore.set_oidc_binding()` 預先綁定 `sub`；本階段沒有遠端綁定端點。
+- **工作階段**：`grantflow_session` 為 HttpOnly、SameSite=Lax、Path=/；遠端模式或 `GRANTFLOW_HTTPS_ONLY=true` 時加 Secure。閒置 8 小時、絕對 12 小時（可用 `GRANTFLOW_SESSION_IDLE_HOURS`／`_ABSOLUTE_HOURS` 調整）。停用賬號會即時撤銷其全部會話，不必等過期。
+- **CSRF**：登入時下發非 HttpOnly 的 `grantflow_csrf`；以 Cookie 認證的寫入請求（POST／PUT／DELETE）必須帶同值的 `X-CSRF-Token`，否則 403 並記 `csrf_denied`。工作台前端會自動從該 Cookie 取值，反向代理不可剝除或改寫 Cookie。
+- **登出**：前端「登出」按鈕 `POST /auth/logout`（帶 `X-CSRF-Token`），伺服器撤銷會話、清 Cookie、記 `logout` 審計後導回 `/login`。
+- **本地應急通道**：本地口令登入在遠端模式預設關閉（`GRANTFLOW_ALLOW_LOCAL_LOGIN=1` 才開）；admin Basic 只允許迴圈來源，非迴圈須明確 `GRANTFLOW_ALLOW_LOCAL_ADMIN=1`。這兩者都是應急開關，不應長期開啟。
+- **單 worker 限制**：OIDC 一次性 state 的進程內登記與 SQLite 單寫者限制都不支援多 worker／多實例。遠端部署請以 `uvicorn app:app --workers 1`（或平台的單實例設定）運行；要水平擴展需先把會話與 state 移到外部存儲，屬下一階段工作。
+
+## 二之三、企業信任遷移（計劃成員、會話表、審計鏈）
+
+升級到含身份／授權／審計的版本時，**既有資料庫必須先遷移**，否則舊賬號不是任何計劃的成員（會看到空登記冊），個案庫也沒有審計鏈。遷移工具是 `scripts/migrate_enterprise.py`，預設 dry-run：
+
+```bash
+# 1) 先停服務（或至少停止寫入），並自行備份一份
+python scripts/migrate_enterprise.py --db output/grantflow.sqlite3           # dry-run：只印計畫
+python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify  # 遷移前應回 1（缺表／缺成員）
+
+# 2) 執行遷移（--apply 預設備份兩個庫到 <db>.bak-<UTC 時間戳>）
+python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --apply
+
+# 3) 覆核通過才啟動服務
+python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify  # 應回 0
+```
+
+- 認證庫預設是與個案庫同目錄的 `auth.sqlite3`，不同路徑時用 `--auth-db`；計劃配置目錄用 `--configs`（預設 `configs/`）。`--backup DIR` 可把備份集中到指定目錄，`--no-backup` 明確跳過（不建議）；`--report PATH` 輸出 JSON 摘要。
+- 遷移做的事：建立／升級 `audit_events`、`audit_seals`（個案庫）與 `accounts`、`plan_members`、`web_sessions`（認證庫）；把每個非 admin／audit 賬號按全局角色加入每個已配置計劃（**只補缺失，不改已存在／已收窄的角色**）；寫一筆創世審計 `system_migrated`（actor=`system`，首行 `prev_hash` 全 0）。
+- **冪等**：重跑 `--apply` 不會新增成員、不會重複寫創世事件；第二次的新增數為 0。若個案庫交易失敗，整批成員回填一併撤銷（跨兩個 SQLite 檔沒有原子交易，極窄情況下可能只留下創世審計，重跑一次即可補齊）。
+- **退出碼**：`0` 成功／覆核通過；`1` 遷移失敗或覆核發現不一致（缺表、缺成員、鏈異常、缺創世事件）；`2` 參數或環境問題（找不到資料庫／配置）。
+- **遷移後收窄權限**：遷移慣例是「全員加入所有既有計劃」以維持升級前的可見範圍；上線後應以 `GET/POST/DELETE /api/plans/{program_id}/members`（admin）逐一收窄到實際職責，並保留 `access_denied`／`plan_member_granted`／`plan_member_revoked` 審計記錄。
+- 遷移**不回填歷史審計**：啟用前的操作只留在個案 `audit` 投影中；鏈從創世事件起算。
 
 ## 三、雲端範例
 
@@ -144,3 +198,7 @@ Origin 檢查會以 `X-Forwarded-Proto` 與 `X-Forwarded-Host` 還原對外地�
 - [ ] 通知寄送方式已明確選定：維持 `GRANTFLOW_NOTICE_TRANSPORT=file`（乾跑）或設為 `smtp` 並同時設 `GRANTFLOW_OUTBOUND=1`、`GRANTFLOW_SMTP_HOST`、`GRANTFLOW_NOTICE_FROM` 與 SMTP 憑據，且已實測寄達。
 - [ ] `GRANTFLOW_OUTBOX_DIR`（file transport）權限只限服務賬號，已納入備份、保留與清理政策（檔案含申請人電郵與結果正文）。
 - [ ] 多實例部署只在一個實例設 `GRANTFLOW_WORKER=1`，其餘 `0`；`GRANTFLOW_NOTICE_MAX_ATTEMPTS` 與寄送逾時已按機構政策確認。
+- [ ] `GRANTFLOW_OIDC_ISSUER／_CLIENT_ID／_CLIENT_SECRET／_REDIRECT_URI` 已在 IdP 註冊且完全一致；`GRANTFLOW_SESSION_SECRET` 至少 32 字元並由密鑰管理注入。
+- [ ] 機構賬號已事先預配並以 `sub`（或已驗證 email）綁定；遠端已關閉本地口令登入與非迴圈 admin 應急通道。
+- [ ] `python scripts/migrate_enterprise.py --db <個案庫> --verify` 回 0（表、成員、審計鏈一致），遷移備份已歸檔。
+- [ ] 服務以單一 worker／單實例運行（`uvicorn --workers 1`）；水平擴展前先完成會話與 OIDC state 外部化。

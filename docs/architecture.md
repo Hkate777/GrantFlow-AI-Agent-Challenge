@@ -49,7 +49,11 @@
 | `workspace.py` | 個案生命週期 | 收件/補件/評分/複議/人工簽發/資助台帳；版本號防衝突；程序快照隨案 |
 | `storage.py` | SQLite 持久化 | 串行化寫入（`BEGIN IMMEDIATE`）、版本衝突、分頁查詢 |
 | `submission.py` | 安全收件 | 表單 JSON 校驗、附件數量/大小上限、`.eml` 解析、SHA-256 指紋冪等 |
-| `auth.py` | 帳號與身份 | scrypt 加鹽口令、HTTP Basic、工作階段 TTL、停用即撤銷全部工作階段 |
+| `auth.py` | 帳號與身份 | scrypt 加鹽口令、HTTP Basic／Bearer、停用即撤銷全部會話、`plan_members` 成員表與 OIDC 主體綁定 |
+| `oidc.py` | OIDC 單一登入協議 | Authorization Code + PKCE、JWKS 快取與 `kid` 輪換、算法白名單與時鐘偏差 |
+| `session.py` | Web 會話存儲 | 隨機 token 只存 SHA-256、絕對／閒置雙期限、CSRF 常數比較、撤銷 |
+| `access.py` | 計劃級授權 | 有效角色（admin 全權／audit 只讀／成員角色白名單）、可見計劃、遷移回填 |
+| `audit.py` | 可自證審計 | 只追加哈希鏈、seal、`verify`（`first_bad`）、JSONL 導出 |
 | `notice.py` | 結果通知草稿與傳送端 | 收件人（申請人＋計劃副本）／主旨／正文／回執聲明、冪等鍵；transport 為 file／smtp／fake |
 | `delivery.py` | 通知持久佇列 | 兩張表、CAS 狀態守衛、退避與判死、`process_due` 單輪處理、背景 `DeliveryWorker` |
 | `llm.py` | LLM 抽象 | Protocol 接口；Mock/OpenAI 兼容/Anthropic/Gemini；`auto` 恆本地 |
@@ -114,6 +118,38 @@ submit（表單/.eml/資料夾）→ 建立個案（含計劃快照 + 服務端�
 **對外物料出口**：`output_gate.py` 是 `ensure_safe_output()` 的實際呼叫點——Web 評審包、CLI 評審包、Excel 總表與結果通知必經該層，命中類型與次數寫入 `gate_report.json`。結果通知另以 `build_ledger(app, assessment, budget_cap)` 建立可信數字台賬，`gate_text(ledger=...)` 檢查通知中台賬外的金額／分數並記入 `數字幻覺` 統計與審計事件。身份方面，Basic 已驗證憑據有短時記憶體快取（停用即清空）；遠端模式停用弱口令演示賬號，評分身份綁定登入帳號，利益衝突以 `subject_id`/`reviewer_id` 結構化比對（舊記錄回退至姓名正規化）。API 憑據由 `secrets.SecretVault` 加密存放，`llm._key()` 優先環境變數、其次密鑰環；明文不進日誌、不落盤，也**不再注入 `os.environ`**。
 
 **可追溯鏈（Finding → 依據卡 → 評測 → 決策品質）**：`Pipeline.traceability()` 把每條 Finding 轉為 `explain.EvidenceCard`（原始出處／排序／規則理由，零 LLM），`eval_traces.rule_checks()` 對卡片做引用完整性／來源多樣性／判定留痕三項零成本檢查（LLM-as-Judge 僅附加、失敗不影響規則），`compliance.classify()` 給出 refuse/degrade/note 三級合規分級（每條帶法規依據並附「未命中不代表合規」聲明），`scoring.deterministic_score()` 提供可稽核的確定性評分（缺維度不補零），`decision_journal` 持久化判定並支援 N 天回看與按模型準確率。CLI 在 `[7/7]` 把全部物料寫入 `output/traceability/`；Web 則由 `Workspace.traceability()` 從已入庫個案即時重建同一套物料，經 `GET /api/cases/{id}/traceability` 回傳（輸出閘門去識別化），前端「可追溯」分頁直接呈現。兩條入口共用 `Pipeline.traceability()`，**不是只有 CLI 離線物料**；全部為規則式、可重現，是「可驗證／可解釋」的落實而非文件口號。
+
+### 企業信任：身份、會話、授權與審計
+
+四個模組各管一件事，上層（`app.py`／`workspace.py`）只組合、不重寫安全規則：
+
+| 模組 | 只做什麼 | 明確不做 |
+|---|---|---|
+| `oidc.py` | discovery、JWKS 快取、JWT 驗簽（RS256／ES256；HS256 僅測試）、授權碼＋PKCE 換 token | 不建會話、不判授權 |
+| `session.py` | 隨機 token（庫中只存 SHA-256）、絕對／閒置過期、CSRF 常數比較、撤銷 | 不碰 HTTP／Cookie 屬性 |
+| `access.py` | 計劃有效角色、可見計劃、越權判定；遷移回填 `backfill_plan_members` | 不寫審計、不回 HTTP |
+| `audit.py` | 只追加事件表、前序哈希鏈、seal、`verify`、JSONL 導出 | 不做身份與授權決策 |
+
+**請求流（`app._auth_guard` → 端點 → 業務模組）**：
+
+```
+請求 → Host／Origin／限流（既有中介層）
+  → 公開路徑（/、/login、/static、/healthz、/readyz、OIDC 端點）直接放行
+  → Cookie 會話 grantflow_session（每次重查賬號存在且未停用）
+      失敗才退回 Bearer（既有 API 客戶端）→ Basic（僅 admin 應急；
+      非迴圈來源須 GRANTFLOW_ALLOW_LOCAL_ADMIN=1）
+  → Cookie 會話的非安全方法：X-CSRF-Token 必須等於 grantflow_csrf（常數時間比較）
+  → 端點：計劃級授權（access.require／require_read；越權先記 access_denied 再回 403）
+  → 業務寫入與 audit.append 同一寫事務（BEGIN IMMEDIATE）：
+    審計寫不進去就整批回滾，回 503（不留「有業務無審計」）
+```
+
+- **身份**：管理員預配賬號；首次 OIDC 登入按 `sub`（次選已驗證 `email`）關聯，未預配一律拒絕並記 `login_denied`，不自動建號。
+- **會話**：`grantflow_session` 為 HttpOnly + SameSite=Lax（HTTPS／遠端模式加 Secure）；idle 8 小時、absolute 12 小時（可調）；停用賬號即撤銷其全部會話。
+- **授權**：`admin` 全權、全局 `audit` 跨計劃只讀，其餘以 `plan_members` 的每計劃角色為準；**未配置的計劃一律拒絕**（含 admin），成員角色必須落在白名單才生效。`GET /api/programs`、`/api/cases` 在 SQL 層就按可見計劃過濾，前端下拉只會拿到可訪問計劃。
+- **審計**：`audit_events(seq, …, prev_hash, hash)` 只追加，`hash` 覆蓋整行（含 `seq`、`at`、`prev_hash`）；`verify` 由 1 重算並核對 `audit_seals`。它能證明「已有記錄未被改寫」，不能證明「沒有記錄被移除」——尾端截斷只有覆蓋該位置的 seal 才能證明，外部 WORM／SIEM 轉發屬下一階段。
+- **遷移**：`scripts/migrate_enterprise.py` 建表、按全局角色回填成員（只補缺失，不改已收窄的角色）、寫入創世審計 `system_migrated`（actor=system）。預設 dry-run，`--apply` 先備份兩個庫，`--verify` 覆核表／成員／鏈並以非零狀態碼回報不一致。
+- **已知限制**：SQLite 單寫者不變，多實例仍需單一 worker（OIDC state 與一次性登記都在進程內）；自製驗簽與本階段只用假 IdP 驗證協議，不代表任一機構 IdP 的實際配置。
 
 ## 4. 多地區審查
 

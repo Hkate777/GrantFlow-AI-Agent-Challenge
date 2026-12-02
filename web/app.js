@@ -65,11 +65,18 @@ const auditLabels = {
   reviewer_assigned: "指派評審", conflict_declared: "利益申報", snapshot_backfilled: "回填計劃快照（遷移）",
 };
 
+// 全局角色標籤：計劃層角色由 /api/auth/me 的 plan_roles 呈現，這裡只做人可讀的對照。
+const roleLabels = {
+  admin: "管理員", audit: "審計員", operator: "經辦",
+  reviewer: "評審", approver: "主管", finance: "財務",
+};
+
 const state = {
   programs: [], cases: [], listReady: false, demoBusy: false, me: null,
   route: null, activeCase: null, caseRequest: 0, registryRequest: 0,
   queue: "all", programFilter: "", statusFilter: "", query: "", rulesOpen: false,
   tab: "overview", editor: null, keepNotice: false, conflictHasConflict: false,
+  oidcKnown: null, redirecting: false,
 };
 
 const content = document.querySelector("#workspace");
@@ -245,11 +252,22 @@ async function api(path, options = {}) {
     throw new Error("無法連接本機伺服器。請確認程式正在執行後重試。");
   }
   const data = await response.json().catch(() => null);
-  if (response.ok && data !== null) return data;
+  if (response.ok) {
+    // 204（例如 Cookie 會話的登出）沒有正文：不是錯誤，回 null 由呼叫方處理。
+    if (response.status === 204) return null;
+    if (data !== null) return data;
+  }
   const detail = data?.detail;
   const description = Array.isArray(detail) ? detail.map((item) => item.msg || valueText(item)).join("。") : detail;
+  // 規格 §9：計劃級授權的拒絕要先說清楚是「沒有這個計劃的權限」，再帶伺服器具體原因；
+  // CSRF 之類的 403 直接顯示伺服器給的可行指示（那是操作問題，不是權限範圍問題）。
+  const forbidden = "無此計劃權限／權限不足";
   const message = response.status === 401
     ? "請先登入：使用管理員發出的賬號與口令；忘記憑據請聯絡系統管理員。"
+    : response.status === 403
+    ? (description && description.includes("CSRF")
+      ? description
+      : `${forbidden}：${description || "如需存取該計劃，請聯絡管理員。"}`)
     : response.status === 409
     ? "資料版本已有更新。請重新載入個案，再提交變更。"
     : description || (response.ok ? "伺服器傳回了無法讀取的資料。" : `操作失敗（${response.status}）。請重試。`);
@@ -387,6 +405,14 @@ function registerRows(target, count) {
     && (!query || [record.app_id, record.title, record.applicant, record.program_id].some((value) => String(value || "").toLocaleLowerCase("zh-HK").includes(query))));
   count.textContent = `${records.length} 宗個案`;
   if (!records.length) {
+    if (isPlanMemberless()) {
+      // 沒有任何計劃成員身份時，列表必然是空的：先說清楚下一步，
+      // 而不是給一個按下去必定 403 的「新增申請」。
+      target.replaceChildren(el("div", "empty-state", el("span", "empty-icon", icon("briefcase")),
+        el("h2", "", "尚未加入任何計劃"),
+        el("p", "muted", "你的帳號尚未被授予任何資助計劃的存取權，請聯絡管理員加入計劃成員。")));
+      return;
+    }
     const empty = !state.cases.length;
     const filtered = Boolean(state.query || state.statusFilter || state.programFilter || state.queue !== "all");
     const actions = el("div", "actions");
@@ -1624,17 +1650,109 @@ document.querySelector(".skip-link").addEventListener("click", (event) => { even
 demoButton.addEventListener("click", importDemo);
 window.addEventListener("hashchange", () => navigate());
 
+// ---------- 身份、登出與登入導向（規格 §9） ----------
+
+const identityNode = document.querySelector("#identity");
+
+function planRoles() {
+  const roles = state.me?.plan_roles;
+  return roles && typeof roles === "object" ? roles : {};
+}
+
+function planCount() {
+  return Object.keys(planRoles()).length;
+}
+
+// admin／audit 是全局例外（全部計劃／只讀），不由 plan_roles 表示。
+function hasGlobalPlanAccess() {
+  return Boolean(state.me) && ["admin", "audit"].includes(state.me.role);
+}
+
+function isPlanMemberless() {
+  return Boolean(state.me) && !hasGlobalPlanAccess() && planCount() === 0;
+}
+
+function isLoginPage() {
+  return location.pathname.replace(/\/+$/, "") === "/login";
+}
+
+// 部署是否配置了機構單一登入：以 /login 頁面是否帶機構登入連結判斷，不新增端點。
+async function oidcConfigured() {
+  if (state.oidcKnown !== null) return state.oidcKnown;
+  try {
+    const response = await fetch("/login", { headers: { Accept: "text/html" } });
+    const page = await response.text();
+    state.oidcKnown = response.ok && page.includes("/auth/oidc/login");
+  } catch {
+    state.oidcKnown = false;
+  }
+  return state.oidcKnown;
+}
+
+function readCookie(name) {
+  for (const part of document.cookie.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key !== name) continue;
+    try {
+      return decodeURIComponent(rest.join("="));
+    } catch {
+      return rest.join("=");
+    }
+  }
+  return "";
+}
+
+async function signOut() {
+  // CSRF 雙提交：Cookie 會話的寫入請求必須帶 X-CSRF-Token（規格 §4.2、§10）。
+  try {
+    await api("/auth/logout", {
+      method: "POST", headers: { "X-CSRF-Token": readCookie("grantflow_csrf") },
+    });
+  } catch (error) {
+    // 會話已失效或 CSRF 已過期時仍要離開；其他錯誤留在原頁並說明原因。
+    if (![401, 403].includes(error.status)) {
+      notice(error.message, "error");
+      return;
+    }
+  }
+  window.location.assign("/login");
+}
+
+function renderIdentity() {
+  if (!identityNode) return;
+  const me = state.me;
+  if (!me) {
+    identityNode.replaceChildren();
+    return;
+  }
+  const nodes = [el("span", "status-label",
+    `${me.display_name || me.account_id} · ${roleLabels[me.role] || me.role}`)];
+  if (hasGlobalPlanAccess()) nodes.push(badge("全部計劃", "info"));
+  else if (planCount()) nodes.push(badge(`計劃 ${planCount()}`, "info"));
+  nodes.push(button("登出", signOut, "quiet"));
+  identityNode.replaceChildren(...nodes);
+}
+
 async function loadMe() {
   // P1-04：取得登入角色以顯隱界面；取得失敗（未登入/舊後端）時保持原有界面，服務端仍為硬閘。
   try {
     state.me = await api("/api/auth/me");
-    demoButton.hidden = Boolean(state.me) && !["operator", "admin"].includes(state.me.role);
-  } catch {
+    demoButton.hidden = !["operator", "admin"].includes(state.me.role);
+  } catch (error) {
     state.me = null;
+    // 規格 §9：只有部署真的配置了機構單一登入才把人導向 /login；本機口令模式維持
+    // 原狀（直接顯示介面、由服務端硬閘），也避免在 /login 上再次導向自己造成迴圈。
+    if (error.status === 401 && !state.redirecting && !isLoginPage() && await oidcConfigured()) {
+      state.redirecting = true;
+      window.location.assign("/login");
+      return;
+    }
   }
+  renderIdentity();
 }
 
 loadMe().finally(() => {
+  if (state.redirecting) return;
   navigate(false);
   if (!state.registryLoading) reloadRegistry();
 });

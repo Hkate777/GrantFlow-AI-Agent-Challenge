@@ -1,8 +1,11 @@
-"""舊個案資料遷移腳本（scripts/migrate_cases.py）的驗收測試（P0-08）。
+"""遷移腳本的驗收測試：舊個案快照回填（P0-08）與企業信任遷移（Task 7）。
 
-每個測試都在 tempfile 建立的暫存目錄內建庫，不接觸 output/、也不接觸任何
-既有 SQLite 檔。測試以 sqlite3 直接寫出「未保存 program_snapshot」的舊格式
-payload，重現升級前的資料形狀。
+上半部（``scripts/migrate_cases.py``）：每個測試都在 tempfile 建立的暫存目錄內
+建庫，不接觸 output/、也不接觸任何既有 SQLite 檔；測試以 sqlite3 直接寫出
+「未保存 program_snapshot」的舊格式 payload，重現升級前的資料形狀。
+
+下半部（``scripts/migrate_enterprise.py``）：計劃成員回填、審計鏈創世事件與
+``--verify``；一律在 pytest 的 ``tmp_path`` 內建出「升級前」的個案庫與認證庫。
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from kkg.auth import AuthStore  # noqa: E402
 from kkg.program import Program  # noqa: E402
 
 
@@ -337,3 +341,258 @@ def test_verify_mode_reports_remaining_candidates():
         assert _payloads(db) == before
         assert _run(root, "--apply", "--no-backup") == 0
         assert _run(root, "--verify") == 0
+
+
+# ---------- 企業信任遷移：scripts/migrate_enterprise.py（Task 7） ----------
+#
+# 驗收面：dry-run 不寫庫、apply 建立成員／創世審計／備份、重跑冪等且不改收窄
+# 過的角色、--verify 通過與否、退出碼，以及全程不接觸 repo 內任何真實資料庫。
+
+
+def _load_enterprise_module():
+    """以檔案路徑載入 scripts/migrate_enterprise.py（scripts/ 不是套件）。"""
+    path = ROOT / "scripts" / "migrate_enterprise.py"
+    name = "grantflow_migrate_enterprise"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+enterprise = _load_enterprise_module()
+
+ENTERPRISE_CONFIGS = ("program_demo.yaml", "campus_pilot.yaml")
+ENTERPRISE_PLANS = {"HK-ACC-2027", "HK-CAMPUS-2027"}
+# (賬號, 顯示名, 全局角色)：admin／audit 是全局例外，不進成員表。
+ENTERPRISE_ACCOUNTS = (("admin", "系統管理員", "admin"), ("auditor", "審計員", "audit"),
+                       ("demo", "本機演示員", "operator"), ("reviewer_demo", "評審員", "reviewer"),
+                       ("approver_demo", "主管", "approver"), ("finance_demo", "財務", "finance"))
+
+
+def _ent_workspace(root: Path) -> dict:
+    """在 tmp_path 建出「升級前」的工作區：舊個案庫、舊認證庫與計劃配置。"""
+    configs = root / "configs"
+    configs.mkdir()
+    for name in ENTERPRISE_CONFIGS:
+        (configs / name).write_text((ROOT / "configs" / name).read_text(encoding="utf-8"),
+                                    encoding="utf-8")
+    auth_db = root / "auth.sqlite3"
+    store = AuthStore(auth_db)
+    for account_id, display_name, role in ENTERPRISE_ACCOUNTS:
+        store.create_account(account_id, display_name, "demo-pass", role=role)
+    db = root / "grantflow.sqlite3"
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute(CASES_TABLE)
+        connection.execute("INSERT INTO cases VALUES ('case-a', 'HK-ACC-2027', 'app-a', '{}')")
+        connection.execute("INSERT INTO cases VALUES ('case-b', 'HK-CAMPUS-2027', 'app-b', '{}')")
+        connection.commit()
+    finally:
+        connection.close()
+    return {"root": root, "configs": configs, "db": db, "auth_db": auth_db}
+
+
+def _ent_run(workspace: dict, *args: str) -> int:
+    return enterprise.main(["--db", str(workspace["db"]),
+                            "--auth-db", str(workspace["auth_db"]),
+                            "--configs", str(workspace["configs"]), *args])
+
+
+def _ent_tables(db: Path) -> set[str]:
+    connection = sqlite3.connect(db)
+    try:
+        return {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        connection.close()
+
+
+def _ent_members(auth_db: Path) -> set[tuple[str, str, str]]:
+    connection = sqlite3.connect(auth_db)
+    try:
+        return {(row[0], row[1], row[2]) for row in connection.execute(
+            "SELECT plan_id, account_id, role FROM plan_members")}
+    finally:
+        connection.close()
+
+
+def _ent_audit(db: Path) -> list[tuple]:
+    connection = sqlite3.connect(db)
+    try:
+        return connection.execute(
+            "SELECT seq, action, actor_id, prev_hash FROM audit_events ORDER BY seq").fetchall()
+    finally:
+        connection.close()
+
+
+def _ent_backups(root: Path) -> list[Path]:
+    return sorted(root.glob("*.bak-*"))
+
+
+def test_enterprise_dry_run_reports_plan_without_writing(tmp_path):
+    """dry-run：印出計畫與待補數量，但不建表、不寫成員、不留備份。"""
+    workspace = _ent_workspace(tmp_path)
+    report_path = tmp_path / "dry.json"
+
+    assert _ent_run(workspace, "--report", str(report_path)) == 0
+
+    assert "audit_events" not in _ent_tables(workspace["db"])
+    assert _ent_members(workspace["auth_db"]) == set()
+    assert _ent_backups(tmp_path) == []
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["mode"] == "dry-run"
+    assert set(report["plans"]) == ENTERPRISE_PLANS
+    # 4 個非 admin／audit 賬號 × 2 個計劃。
+    assert report["totals"]["memberships_pending"] == 8
+    assert report["applied"]["memberships_added"] == 0
+    assert any("audit_events" in action for action in report["actions"])
+
+
+def test_enterprise_apply_creates_members_genesis_and_backups(tmp_path):
+    """apply：非 admin／audit 賬號按全局角色加入每個計劃、寫創世審計、兩個庫都有備份。"""
+    workspace = _ent_workspace(tmp_path)
+
+    assert _ent_run(workspace, "--apply") == 0
+
+    members = _ent_members(workspace["auth_db"])
+    assert {plan for plan, _account, _role in members} == ENTERPRISE_PLANS
+    assert ("HK-ACC-2027", "demo", "operator") in members
+    assert ("HK-ACC-2027", "reviewer_demo", "reviewer") in members
+    assert ("HK-CAMPUS-2027", "approver_demo", "approver") in members
+    assert ("HK-CAMPUS-2027", "finance_demo", "finance") in members
+    assert not any(account in ("admin", "auditor") for _plan, account, _role in members)
+
+    events = _ent_audit(workspace["db"])
+    assert len(events) == 1
+    seq, action, actor_id, prev_hash = events[0]
+    assert (seq, action, actor_id) == (1, "system_migrated", "system")
+    assert prev_hash == "0" * 64
+    assert {"audit_events", "audit_seals"} <= _ent_tables(workspace["db"])
+
+    backups = _ent_backups(tmp_path)
+    assert sorted(path.name.rsplit(".bak-", 1)[0] for path in backups) == [
+        "auth.sqlite3", "grantflow.sqlite3"]
+    # 備份保留遷移前狀態：認證庫還沒有成員、個案庫還沒有審計鏈。
+    auth_backup = next(path for path in backups if path.name.startswith("auth.sqlite3"))
+    case_backup = next(path for path in backups if path.name.startswith("grantflow.sqlite3"))
+    assert _ent_members(auth_backup) == set()
+    assert "audit_events" not in _ent_tables(case_backup)
+
+
+def test_enterprise_second_apply_is_idempotent_and_keeps_narrowed_roles(tmp_path):
+    """重跑：不再新增成員、不重複創世事件，且不把管理員收窄過的角色改回全局角色。"""
+    workspace = _ent_workspace(tmp_path)
+    assert _ent_run(workspace, "--apply", "--no-backup") == 0
+    connection = sqlite3.connect(workspace["auth_db"])
+    try:
+        connection.execute("UPDATE plan_members SET role='finance'"
+                           " WHERE plan_id='HK-ACC-2027' AND account_id='reviewer_demo'")
+        connection.commit()
+    finally:
+        connection.close()
+
+    report_path = tmp_path / "second.json"
+    assert _ent_run(workspace, "--apply", "--no-backup", "--report", str(report_path)) == 0
+
+    members = _ent_members(workspace["auth_db"])
+    assert len(members) == 8
+    assert ("HK-ACC-2027", "reviewer_demo", "finance") in members
+    assert len(_ent_audit(workspace["db"])) == 1
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["applied"]["memberships_added"] == 0
+    assert report["applied"]["audit_event"] is None
+    assert report["applied"]["backups"] == []
+
+
+def test_enterprise_verify_fails_before_apply_and_passes_after(tmp_path):
+    """--verify：遷移前指出缺表／缺成員並回 1；apply 後回 0，且覆核本身不寫庫。"""
+    workspace = _ent_workspace(tmp_path)
+
+    assert _ent_run(workspace, "--verify") == 1
+
+    assert _ent_run(workspace, "--apply", "--no-backup") == 0
+    report_path = tmp_path / "verify.json"
+    assert _ent_run(workspace, "--verify", "--report", str(report_path)) == 0
+
+    result = json.loads(report_path.read_text(encoding="utf-8"))["verify"]
+    assert result["ok"] is True
+    assert result["mismatches"] == []
+    assert result["chain"]["ok"] is True
+    # 覆核不寫庫：成員與審計鏈維持 apply 後的狀態。
+    assert len(_ent_members(workspace["auth_db"])) == 8
+    assert len(_ent_audit(workspace["db"])) == 1
+    assert _ent_backups(tmp_path) == []
+
+
+def test_enterprise_verify_detects_missing_membership(tmp_path):
+    """撤銷一筆成員後覆核：指名賬號與計劃，並以非零狀態碼結束。"""
+    workspace = _ent_workspace(tmp_path)
+    assert _ent_run(workspace, "--apply", "--no-backup") == 0
+    connection = sqlite3.connect(workspace["auth_db"])
+    try:
+        connection.execute("DELETE FROM plan_members"
+                           " WHERE plan_id='HK-CAMPUS-2027' AND account_id='demo'")
+        connection.commit()
+    finally:
+        connection.close()
+    report_path = tmp_path / "verify-missing.json"
+
+    assert _ent_run(workspace, "--verify", "--report", str(report_path)) == 1
+
+    mismatches = json.loads(report_path.read_text(encoding="utf-8"))["verify"]["mismatches"]
+    assert len(mismatches) == 1
+    assert "demo" in mismatches[0] and "HK-CAMPUS-2027" in mismatches[0]
+
+
+def test_enterprise_verify_detects_tampered_audit_chain(tmp_path):
+    """改寫任一審計事件欄位：覆核必須以非零狀態碼指出鏈異常。"""
+    workspace = _ent_workspace(tmp_path)
+    assert _ent_run(workspace, "--apply", "--no-backup") == 0
+    connection = sqlite3.connect(workspace["db"])
+    try:
+        connection.execute("UPDATE audit_events SET detail='tampered' WHERE seq=1")
+        connection.commit()
+    finally:
+        connection.close()
+    report_path = tmp_path / "verify-chain.json"
+
+    assert _ent_run(workspace, "--verify", "--report", str(report_path)) == 1
+
+    result = json.loads(report_path.read_text(encoding="utf-8"))["verify"]
+    assert result["ok"] is False
+    assert result["chain"]["first_bad"] == 1
+    assert any("審計鏈" in message for message in result["mismatches"])
+
+
+def test_enterprise_backup_directory_and_no_backup(tmp_path):
+    """--no-backup 不產生備份；--backup DIR 把兩個庫的備份放進指定目錄。"""
+    workspace = _ent_workspace(tmp_path)
+    assert _ent_run(workspace, "--apply", "--no-backup") == 0
+    assert _ent_backups(tmp_path) == []
+
+    target = tmp_path / "backups"
+    assert _ent_run(workspace, "--apply", "--backup", str(target)) == 0
+
+    names = sorted(path.name for path in target.glob("*.bak-*"))
+    assert len(names) == 2
+    assert names[0].startswith("auth.sqlite3.bak-")
+    assert names[1].startswith("grantflow.sqlite3.bak-")
+
+
+def test_enterprise_missing_database_or_configs_exit_two(tmp_path):
+    """前置條件不成立回 2（參數／環境問題），不是 1（覆核不一致）。"""
+    workspace = _ent_workspace(tmp_path)
+    assert enterprise.main(["--db", str(tmp_path / "missing.sqlite3"),
+                            "--auth-db", str(workspace["auth_db"]),
+                            "--configs", str(workspace["configs"])]) == 2
+
+    empty = tmp_path / "empty-configs"
+    empty.mkdir()
+    assert enterprise.main(["--db", str(workspace["db"]),
+                            "--auth-db", str(workspace["auth_db"]),
+                            "--configs", str(empty)]) == 2

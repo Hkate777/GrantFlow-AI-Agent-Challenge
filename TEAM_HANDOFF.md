@@ -1,6 +1,6 @@
 # GrantFlow · 團隊交接說明
 
-> 更新日期：2026-11-24 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執與通知派發都已併入**本地** `main`）
+> 更新日期：2026-12-02 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執、通知派發，以及**企業級信任（OIDC／會話／計劃授權／審計鏈／遷移 CLI）**都已併入**本地** `main`）
 > **現況如實（推送與 CI）**：工作區乾淨，但本地 `main` 目前比 `origin/main` **多 34 個提交且尚未 push**；遠端 `main` 停在 2026-11-22 的 P1-04 批次（`origin/main` 最新提交為「P1-04: reviewer assignment…」）。這些本地提交**沒有跑過 CI**——本文件舊版寫的「本地與遠端一致、CI 全綠」只適用於**已推送的舊批次**，不涵蓋 2026-11-23 之後的工作。推送前請先 `git fetch origin` 確認遠端，並以 `git rev-list --count origin/main..HEAD` 查看當時實際差距（本行數字會隨每次本地提交變動）；確切 HEAD 以 `git rev-parse HEAD` 為準，不在本文件寫死 SHA 以免自我過期。
 > 倉庫：https://github.com/Hkate777/GrantFlow-AI-Agent-Challenge （舊名 KK_Garden，GitHub 自動重定向）
 > 本地檢出：`C:\Users\25345\Documents\New project\KK_Garden`
@@ -14,6 +14,8 @@
 > **最新進度（2026-11-23，企業級硬化批次）**：①**個案級授權**（P0-03 代碼側）——`reviewer` 角色的列表只回本人「已指派且未迴避」個案（分頁 `total` 同步），詳情/評審包/可追溯物料/管理報告一律 403；**遠端模式**下評審的批量 `PUT /scores` 改走身份綁定**單行 upsert**（不可整批覆寫、不可繞過指派→申報→評分三閘），admin 仍可更正。②**跨頁狀態一致**（P0-10 代碼側）——批次發現（重複/離羣）改按**計劃全集**以 SQLite JSON 投影計算，列表任一頁、詳情與評審包對同一案的 `status`/`holds` 完全一致（列表項亦回傳 `holds` 供核對；修復前分頁會出現「列表待簽發、詳情待人工覆核」）。③**P1-05 簽發 UI 明示**——新增「簽發要求」面板（評委最低人數／已指派未迴避／已提交評分，按評審身份去重，未達標說明尚欠幾人與其他待處理事項）。④**P0-08 遷移工具**——`scripts/migrate_cases.py` 回填舊個案 `program_snapshot`（dry-run 預設、自動備份、單一交易、冪等、缺計劃跳過）。⑤**P1-16 基礎**——真實瀏覽器 E2E（Playwright）覆蓋登入→收件→指派→申報→評分→覆核→簽發→解盲全流程。⑥修復 3 個實測 UI 缺陷：指派表單 `[object Promise]` 阻斷、簽發後前端未解盲、待辦事項重複前綴。⑦**獨立驗收後的補修**：1 個 high（`/traceability` 的確定性評分以全部評分為樣本，會把首位評審的逐維度原始分回給另一名評審 → 已改為簽發前只採本人評分行）、3 個 medium（本機批量評分回應未盲評、跨個案查重外洩其他申請編號、同名評審賬號令個案卡在 `invalid_scores`）、4 個 low（簽發要求面板按行數計人、審計標籤缺遷移事件、`_edit` 死碼、列表不帶 holds）均已修並補回歸。第二輪聚焦複核再發現 **N1**（可追溯依據卡仍帶出其他申請編號）、**N2**（前端批次評分／覆核／批核按鈕未按角色區分，operator 一按即 403）、**N3**（測試註解重複），亦已修；遮罩現由 `workspace.mask_foreign_app_ids()` 統一供應，詳情／評審包／可追溯三處共用。⑧**收件回執與權威收件時刻（P0-05 代碼側）**：個案入庫即寫 `intake`（回執編號、渠道、服務端時刻、計劃時區、內容摘要、郵件 Message-ID），`/receipt` 端點可查閱與下載文字回執（受個案級授權），截止判定改用計劃時區（`Program.timezone`）換算，不再沿用主機時區。
 >
 > **最新進度（2026-11-24，通知派發 P1-07/P1-08）**：簽發後的**正式結果通知改為持久佇列派發**——個案「通知與派發」分頁（預覽 → 確認派發 → 狀態／重送／取消／登記退信）與營運「通知派發」佇列頁（批次預覽與批次派發，單次上限 50 宗）。**預設 file transport 乾跑**：只寫 `.eml` 到 `GRANTFLOW_OUTBOX_DIR`（預設資料庫同目錄 `outbox/`），不對外寄信；SMTP 必須 `GRANTFLOW_NOTICE_TRANSPORT=smtp`＋`GRANTFLOW_OUTBOUND=1`＋`GRANTFLOW_SMTP_HOST`＋`GRANTFLOW_NOTICE_FROM`，遠端模式設定不全時啟動即失敗。背景 worker（預設 2 秒一輪、可設 `GRANTFLOW_WORKER_INTERVAL`）負責寄送、指數退避重試、判死與回收逾時 `sending`；派發與寄送結果都寫個案審計（actor「系統（通知）」）。權限：operator／approver（admin 放行），評審與財務連個案分頁與左欄入口都不可見。真實瀏覽器 E2E 已擴充到「簽發 → 預覽 → 確認派發 → 已寄出 → 檢查 outbox 的 `.eml` → 評審看不到派發分頁與入口」。另備**獨立 worker 腳本** `scripts/notice_worker.py`：獨立於 Web 程序常駐或以 `--once` 跑一輪（有通知判死時退出碼 1，排程可據此告警），結果同樣回寫個案審計；`--transport file` 只寫 outbox、完全不查 smtp 環境。
+>
+> **最新進度（2026-12-02，企業級信任：OIDC 單一登入、計劃授權、可自證審計）**：①**身份**——OIDC Authorization Code + PKCE（`kkg/oidc.py`，自製 RS256／ES256 驗簽，不新增運行時依賴）；服務端會話（`kkg/session.py`，庫中只存 token 的 SHA-256、idle 8h／absolute 12h、停用即撤銷）＋ HttpOnly／SameSite=Lax（遠端加 Secure）Cookie ＋ CSRF 雙提交（非安全方法須帶 `X-CSRF-Token`，與 `grantflow_csrf` 常數時間比較）；本地口令與 admin Basic 降為應急通道（遠端預設關閉，非迴圈來源須明確開關）。②**授權**——`plan_members` 每計劃角色（operator／reviewer／approver／finance），admin 全權、全局 audit 跨計劃只讀；`/api/programs`、`/api/cases` 在 SQL 層按可見計劃過濾；成員管理 API 與 `access_denied`／`plan_member_granted`／`plan_member_revoked` 審計。③**審計**——獨立只追加 `audit_events` 哈希鏈（`seq`＋`prev_hash`＋整行哈希）＋ `audit_seals`；`/api/audit/verify`／`export`／`seal`；業務寫入與審計同一交易，審計失敗即整批回滾（503）。④**遷移**——`scripts/migrate_enterprise.py`（預設 dry-run；`--apply` 先備份兩個庫、回填成員、寫創世審計 `system_migrated`、冪等；`--verify` 覆核表／成員／鏈）。⑤**前端**——`loadMe` 在 401 且已配置 OIDC 時導向 `/login`（在 `/login` 上不會迴圈）、頂欄姓名／角色／計劃數與「登出」（帶 CSRF）、403 顯示「無此計劃權限／權限不足」、無成員計劃時給空狀態提示。對應測試：`test_oidc`／`test_session`／`test_access`／`test_audit_chain`／`test_enterprise_api`／`test_security`／`test_migration`。真實瀏覽器的企業流程（假 IdP 登入 → 跨計劃不可見 → 登出）留待下一批。
 
 ---
 
@@ -31,6 +33,10 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 | 兩線整合 | **已完成**：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
 | 乾淨安裝 | 隔離 venv 只裝 `requirements.txt` → 全綠（依賴已鎖定相容區間並補 `httpx`/`httpx2`/`python-multipart`，CI 綠燈） |
 | 身份與角色 | **P0-06/07/03（代碼側）已落地**：所有 /api 需 HTTP Basic；角色矩陣 operator/reviewer/approver/finance/admin（**經辦另含評審指派**）；Basic 短時快取降低 scrypt 成本、停用即清空；遠端模式不建立/自動停用弱口令演示賬號；評分身份綁定登入帳號（`reviewer_id`），衝突以結構化 ID 比對；`decline_allowed` 已修復「缺材料不能否決」；前端移除寫死 demo 提示。**個案級授權（2026-11-23）**：評審角色的讀取與導出限於本人「已指派且未迴避」的個案（列表/詳情/評審包/可追溯/管理報告），未指派與已迴避一律 403；遠端模式評審的批量 PUT 改走身份綁定單行 upsert，三閘不可繞過。 |
+| 身份與會話 | **企業信任（代碼側）已落地（2026-12-02）**：OIDC Authorization Code＋PKCE（RS256／ES256，HS256 僅測試）、JWKS 快取與 `kid` 輪換；服務端會話 `web_sessions`（庫中只存 token 的 SHA-256、idle 8h／absolute 12h、停用即撤銷全部會話）、HttpOnly＋SameSite=Lax（遠端）Secure Cookie、CSRF 雙提交；`/login` 靜態頁與 `/auth/logout`；本地口令與 admin Basic 降為應急通道。 |
+| 計劃授權 | **企業信任（代碼側）已落地（2026-12-02）**：`plan_members(plan_id, account_id, role)`；有效角色＝admin 全權／全局 audit 跨計劃只讀／成員角色（白名單才生效）；`/api/programs`、`/api/cases`、個案詳情、各寫入端點、簽發、台帳與通知派發全部按計劃隔離；成員管理 `GET/POST/DELETE /api/plans/{id}/members`（admin）；`/api/auth/me` 回 `plan_roles`／`auth_kind`。 |
+| 可自證審計 | **企業信任（代碼側）已落地（2026-12-02）**：只追加 `audit_events`（`seq`＋`prev_hash`＋整行 SHA-256）、`audit_seals`、`/api/audit/verify`／`export`／`seal`；認證、授權拒絕、成員變更、個案生命週期、通知派發、seal 全部入鏈；業務寫入與審計同一寫事務（審計失敗即回滾）。 |
+| 企業遷移 | `scripts/migrate_enterprise.py`：**預設 dry-run**；`--apply` 先以 SQLite 在線備份備份兩個庫（`<db>.bak-<UTC時間戳>`）、回填計劃成員（只補缺失、不改已收窄角色）、寫創世審計 `system_migrated`（actor=system）、重跑冪等；`--verify` 覆核表／成員／鏈（不一致回 1，缺檔／缺配置回 2）。**尚未對真實機構庫執行**。 |
 | 評審工作流 | **P1-04 已落地**：個案級評審指派（`POST /assignments`，operator，經 auth 校驗 reviewer 角色）→ 利益申報（`POST /conflict`；申報有衝突即迴避、移除其評分、須經辦替補）→ 獨立評分（`POST /scores`，身份綁定 upsert，未指派/未申報/已迴避一律拒收）→ 盲評投影（`_blind`：reviewer 角色簽發前只見本人評分與 status/holds/todos，列表隱總分、評審包 review.json 同樣盲評，簽發後解除）；狀態機新增 `pending_assignment`（插在待評分之前、材料/資格/複議之後，並列入程序性 holds 不可否決）；可指派名單 `GET /api/reviewers`。**2026-11-23 補完**：評審讀取與導出同樣受個案指派限制（P0-03）；簽發後列表/詳情/前端一併解盲；「簽發要求」面板明示評委最低人數與已提交數（P1-05）。 |
 | 安全與私隱 | **已加固**：注入偵測前移至送模型之前（規則＋啟發式，**僅提示不保證攔截**）、隔離包裝、輸出審查；`output_gate.py` 讓 `ensure_safe_output()` 真正接入 Web/CLI 評審包、Excel 與通知；去識別化不再 `restore()` 回明文，正則加 Luhn/語境降低誤傷；密鑰環明文不進 `os.environ`；端點 `/api/security/*`；CLI `scripts/vault_cli.py keys` |
 | 字形標準化 | **15 地區**配置；OpenCC `s2hk`/`s2twp`/`t2s` 逐字精確標準化 + 香港標準字白名單；`detect_script` 支援 hant/hans/ja/ko/latin；端點 `/api/script/audit`、`/api/script/regions` |
@@ -87,10 +93,19 @@ python app.py --port 8010                     # http://127.0.0.1:8010（8000 常
 
 # CLI（多地區 + 多模型）
 python cli.py --llm mock --region HK --out <臨時目錄>
+
+# 企業信任遷移（升級既有庫時；預設 dry-run，不寫庫）
+python scripts/migrate_enterprise.py --db output/grantflow.sqlite3            # 只看計畫與待補數量
+python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --apply    # 備份兩個庫＋回填成員＋創世審計
+python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify   # 覆核通過應回 0
+# 認證庫預設為個案庫同目錄的 auth.sqlite3；不同路徑用 --auth-db，備份集中用 --backup DIR，摘要用 --report PATH。
 ```
 
 **環境變數**：`GRANTFLOW_DB`（SQLite 路徑）、`KKG_TESSERACT`/`KKG_OCR_LANG`（OCR）、
 `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`GEMINI_API_KEY`（**僅顯式 `--llm` 時生效**；`auto` 恆為本地 Mock）。
+企業信任相關：`GRANTFLOW_OIDC_ISSUER`／`_CLIENT_ID`／`_CLIENT_SECRET`／`_REDIRECT_URI`／`_SCOPES`／`_ALLOW_HS256`、
+`GRANTFLOW_SESSION_SECRET`（≥32 字元；遠端／多 worker 必須設定）、`GRANTFLOW_SESSION_IDLE_HOURS`（預設 8）、
+`GRANTFLOW_SESSION_ABSOLUTE_HOURS`（預設 12）、`GRANTFLOW_ALLOW_LOCAL_LOGIN`、`GRANTFLOW_ALLOW_LOCAL_ADMIN`。詳見 `docs/deployment.md` §二之二。**遠端部署請以單一 worker 運行**（OIDC state 的一次性登記在進程內，SQLite 亦為單寫者）。
 
 ---
 
@@ -175,6 +190,12 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 14. **outbox 是含 PII 的明文目錄**：file transport 寫出的 `.eml` 內含申請人電郵、申請編號與結果正文（UTF-8 明文，便於用文字編輯器核對）。目錄權限沿用程序賬號，預設 `GRANTFLOW_OUTBOX_DIR` 為資料庫同目錄的 `outbox/`；部署時必須限定目錄權限、納入備份與清理政策，**不可**放在可公開讀取的靜態目錄或版本庫內。
 15. **SMTP 沒有 DSN／退信自動回流**：傳送端只看同步 SMTP 應答——5xx 與收件人全拒／部分被拒判永久失敗（進 `dead`／待人工），4xx 與連線錯誤判可重試；**未解析 DSN 退信郵件、也沒有退信信箱**。退信須人工在佇列頁「登記退信」後再「重送」。亦未支援附件、樣板變數渲染與多語正文（正文取自簽發時的通知稿）。
 16. **多 worker 的租約缺口**：`notifications.owner` 欄位目前未用作租約（lease），只有同一列的 CAS 競爭。多個程序同時跑 worker 時不會同時寄出同一列，但崩潰後的回收要等 `send_timeout`，且多個 worker 會加重 SQLite 寫鎖競爭。多實例部署前請只在一個實例設 `GRANTFLOW_WORKER=1`，其餘設 `0`。
+17. **審計與業務同庫**：能證明「已有記錄未被改寫」，但擋不住有資料庫寫權限者重寫整條鏈；尾端截斷只有覆蓋該位置的 seal 能證明，而 seal 本身可被刪（只能從 `seals_checked` 下降察覺）。**外部 WORM／SIEM 實時轉發、seal 異地保存屬下一階段。** 上線前請把 `/api/audit/export` 或資料庫備份納入異地保存政策。
+18. **沒有 SAML／SCIM／MFA／多機構租戶隔離**：本階段只有 OIDC（MFA 交由 IdP），且是單一機構；SAML、賬號自動開通（SCIM）與跨機構租戶隔離不在本階段範圍。
+19. **真實 IdP 未驗證**：OIDC 只用進程內假 IdP 驗證協議（discovery／JWKS／authorize／token／state／nonce／PKCE）；Entra／Keycloak 等實際配置、JWKS 輪換與時鐘偏差仍需機構實測。
+20. **企業信任遷移未對真實庫執行**：`scripts/migrate_enterprise.py` 只在測試庫驗證（dry-run／apply／冪等／verify／備份）；對真實機構庫執行前請先 dry-run 與 `--verify`，並演練「備份→apply→verify→必要時以備份還原」。
+21. **成員遷移是「全員加入所有既有計劃」**：為維持升級前的可見範圍，遷移把每個非 admin／audit 賬號按全局角色加入每個計劃；上線後必須以成員管理 API 收窄。啟動時的回填只做一次（成員表非空即跳過），撤銷不會因重啟復活，但**新加入的計劃不會自動授予任何人**。
+22. **前端企業流程未跑真實瀏覽器 E2E**：`/login` 導向、頂欄身份／登出、403 文案與空狀態只做了 `node --check` 與靜態審閱；企業流程 E2E（假 IdP 登入 → Cookie → 跨計劃不可見 → 登出）在下一批補上。
 
 ---
 
@@ -203,6 +224,11 @@ python cli.py --llm mock --region HK --out <臨時目錄>
 - [x] ~~P0-08（工具側）：舊個案快照遷移腳本~~（2026-11-23；`scripts/migrate_cases.py`，尚待對真實庫執行）
 - [x] ~~P1-16（本機側）：真實瀏覽器 E2E~~（2026-11-23；`tests/test_browser_e2e.py`，默認 skip）
 - [ ] P0-02/03（機構側）：機構級 OIDC/SSO 登入 + 計劃成員/跨計劃授權（代碼側身份、角色與評審個案級授權已備）
+- [x] ~~P0-02/03（代碼側）：OIDC 單一登入、Cookie 會話與 CSRF、計劃成員／每計劃角色、獨立哈希鏈審計~~（2026-12-02；`oidc.py`／`session.py`／`access.py`／`audit.py`＋`app.py` 端點＋`scripts/migrate_enterprise.py`；測試 `test_oidc`／`test_session`／`test_access`／`test_audit_chain`／`test_enterprise_api`／`test_migration`。**機構側剩餘**：接真實 IdP、SAML／SCIM、審計外部保存）
+- [ ] P0-02/03（機構側·真實 IdP）：以 Entra／Keycloak 實測 discovery、JWKS 輪換、時鐘偏差與首次綁定流程
+- [ ] 審計外部保存：WORM／SIEM 實時轉發、`/api/audit/seal` 定期化與 seal 異地保存；把 export 納入異地備份
+- [ ] 企業流程真實瀏覽器 E2E：假 IdP 登入 → Cookie 會話 → 跨計劃個案不可見 → 登出（`GRANTFLOW_E2E=1`）
+- [ ] 對真實機構庫執行 `migrate_enterprise.py`（dry-run → apply → verify）並演練以備份還原；上線後以成員 API 收窄權限
 - [x] ~~P0-05（代碼側）：收件時間/回執正式化~~（2026-11-23；`intake` 回執＋`/receipt` 端點＋計劃時區截止判定；郵件/短信投遞與申請人自助查詢仍屬 P1-01/P1-02）
 - [x] ~~P1-07／P1-08（代碼側）：正式結果通知派發——持久佇列、背景 worker、退信處理、審計與角色權限~~（2026-11-24；`src/kkg/notice.py`＋`delivery.py`＋`app.py` 端點與 worker＋個案分頁／佇列頁；`tests/test_notice.py`／`test_notice_api.py`／`test_delivery_queue.py`，真實瀏覽器 E2E 已覆蓋派發與 outbox 檔案。**代碼側剩餘**：SMTP 未對真實伺服器實測、DSN 退信回流、outbox 權限與清理政策、多實例 worker 租約、批量派發 CLI（Web 佇列頁已可批次派發；`scripts/notice_worker.py` 只處理佇列，不做批次派發））
 - [ ] P1-07／P1-08（機構側）：接真實 SMTP 並驗證寄達與退信回流、制定 outbox（含 PII）的權限與保留政策、多實例部署只在一台開 worker
@@ -231,15 +257,19 @@ src/kkg/
   script.py           字形標準化引擎（OpenCC s2hk/s2twp/t2s + 香港白名單 + 逐處定位）
   guard.py            安全護欄（注入偵測/輸出審查/不可信資料隔離）
   secrets.py          加密密鑰環（scrypt+HMAC，明文不落盤）
-  auth.py             本地賬號 + HTTP Basic + 角色（P0-06/07）
+  auth.py             本地賬號 + HTTP Basic + 角色（P0-06/07）；accounts 的 OIDC 綁定（email／oidc_subject）與 plan_members 成員表
+  oidc.py             OIDC discovery／JWKS／JWT 驗簽（RS256・ES256）／授權碼＋PKCE 換 token
+  session.py          Web 會話存儲（token 只存 SHA-256、idle／absolute 雙期限、CSRF 常數比較、撤銷）
+  access.py           計劃級授權（有效角色／可見計劃／越權判定）與遷移回填 backfill_plan_members
+  audit.py            只追加審計哈希鏈（audit_events／audit_seals、append／seal／verify／export_rows）
   notice.py           結果通知草稿（收件人/主旨/正文/冪等鍵/回執聲明）+ transport（file・smtp・fake）
   delivery.py         通知持久佇列（notifications/notification_attempts）、CAS 狀態守衛、process_due 與背景 worker
   export.py           Excel 匯出
 configs/program_demo.yaml     示範計劃（HK-ACC-2027）
 configs/campus_pilot.yaml     校園試點計劃（第二套規則）
 configs/regions/*.yaml        15 地區配置
-web/                  前端（app.js/index.html/styles.css）
-scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填） / notice_worker.py（獨立通知 worker：常駐或 --once，結果回寫個案審計，--transport file 只寫 outbox、不查環境）
+web/                  前端（app.js/index.html/styles.css）；頂欄顯示姓名／角色／計劃數與登出，403 文案與無成員計劃的空狀態
+scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填） / migrate_enterprise.py（企業信任遷移：成員回填＋創世審計＋覆核，預設 dry-run） / notice_worker.py（獨立通知 worker：常駐或 --once，結果回寫個案審計，--transport file 只寫 outbox、不查環境）
 tests/                333 項測試（含 test_roles/test_security/test_assignments/test_case_scope/test_page_consistency/test_storage_projection/test_migration/test_receipt/test_notice/test_notice_api/test_delivery_queue；test_browser_e2e 默認 skip，設 GRANTFLOW_E2E=1 才跑）
 docs/                 architecture.md / deployment.md / proposal-outline.md / RELEASE_NOTES_v1.0~v1.1
 Dockerfile / docker-compose.yml  非 root 容器、/data 持久卷、健康檢查
@@ -251,8 +281,9 @@ deploy/               fly.toml / render.yaml 雲端部署範例
 ## 10. 接手第一天建議
 
 1. `git switch main && git pull` → `python -m pytest tests -q`（應 341 passed + 9 skipped，vault 權限位 1 項為 Windows 已知差異；E2E 另設 `GRANTFLOW_E2E=1` 才跑）；異地啟動見 `docs/deployment.md`。
-2. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
-3. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。
-4. 讀 [全面審評與改進清單](<C:/Users/25345/Documents/New project/GrantFlow_全面审评与改进清单.md>) 的 P0 表，認領剩餘的人工項（OIDC/SSO、環境分離、備份演練）或 P0-08 遷移腳本。
+2. **企業信任**：先跑 `python scripts/migrate_enterprise.py --db <你的庫>` 看 dry-run 計畫，再 `--apply`、`--verify`（應回 0）；之後才啟動服務，並以不同角色驗證「看不到非成員計劃」。本機演示模式未配置 OIDC，仍以 Basic／`/api/auth/login` 取得身份。
+3. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
+4. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。
+5. 讀 [全面審評與改進清單](<C:/Users/25345/Documents/New project/GrantFlow_全面审评与改进清单.md>) 的 P0 表，認領剩餘的人工項（真實 IdP 對接、環境分離、備份演練、審計外部保存）。
 
 > 本專案的核心原則：**證據可追溯、決定可重現、正式通知由人簽發**。改動時守住這三條。
