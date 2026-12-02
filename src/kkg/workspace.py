@@ -355,10 +355,10 @@ class Workspace:
         with self.store.transaction() as connection:
             if reviewer_id is None:
                 records = self.store.list(connection, limit=limit, offset=offset,
-                                          plan_ids=plan_ids)
-                total = self.store.count(connection, plan_ids=plan_ids)
+                                          program_ids=plan_ids)
+                total = self.store.count(connection, program_ids=plan_ids)
             else:
-                ids = self.store.assigned_ids(connection, reviewer_id, plan_ids=plan_ids)
+                ids = self.store.assigned_ids(connection, reviewer_id, program_ids=plan_ids)
                 total = len(ids)
                 window = ids[offset:] if limit is None else ids[offset:offset + limit]
                 records = [self.store.get(connection, case_id) for case_id in window]
@@ -563,7 +563,7 @@ class Workspace:
         ``plan_ids`` 同 ``notices``：只列出可見計劃內待派發的個案。
         """
         with self.store.transaction() as connection:
-            cases = self.store.list(connection, plan_ids=plan_ids)
+            cases = self.store.list(connection, program_ids=plan_ids)
             active = {row["case_id"] for row in delivery.list_notifications(
                 connection, states=list(self.NOTICE_ACTIVE_STATES))}
         items = []
