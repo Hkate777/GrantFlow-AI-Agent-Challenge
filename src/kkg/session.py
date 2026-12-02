@@ -7,10 +7,17 @@
 - 原始 token 只在 ``create`` 回傳一次；庫中只存 SHA-256，資料庫洩露不等於
   會話可被直接使用。
 - 每次 ``resolve`` 都重新檢查撤銷與過期；閒置期限隨活動滑動，絕對期限永不延長。
-- 賬號是否存在／停用不在此模組判斷：由 ``AuthStore.identity_for_account`` 在
-  同一請求內校驗，停用即時生效。
+- 會話查詢本身不判斷賬號狀態（避免與 auth 表耦合）；組合守衛
+  ``identity_from_session`` 再經 ``AuthStore.identity_for_account`` 校驗，
+  停用即時生效；停用／改角色路徑另呼叫 ``revoke_account_sessions``。
 - 所有時間以帶時區的 UTC ISO-8601 字串入庫；``now`` 可注入以利測試。
 - 錯誤訊息與日誌不含 token／CSRF 值；CSRF 比較一律 ``hmac.compare_digest``。
+- **交易邊界**：本存儲用自己的 autocommit 連線（與 ``AuthStore`` 同庫但不同連線），
+  無法加入呼叫方已開啟的交易。Task 5 的登入流程必須自行處理順序／補償：建立
+  會話後若審計寫入失敗，應立即 ``revoke`` 該 token；或接受「先建會話、後寫審計」
+  在審計失敗時留下短命會話（不影響授權，但留痕缺一筆）。
+- ``resolve`` 預設不回傳 ``token_hash``／``csrf_secret``；只有需要比對 CSRF 的
+  上層才傳 ``include_secrets=True``。
 """
 from __future__ import annotations
 
@@ -20,6 +27,10 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:       # 只為型別；auth 不反向依賴 session，不會循環匯入。
+    from kkg.auth import AuthStore, Identity
 
 TOKEN_BYTES = 32          # urlsafe token 的隨機位元組數
 CSRF_BYTES = 32
@@ -114,8 +125,21 @@ def _hours(value: object, name: str) -> timedelta:
     return timedelta(hours=float(value))
 
 
+def _projection(row: sqlite3.Row, include_secrets: bool) -> dict:
+    """會話的對外投影：預設不含 token 哈希與 CSRF secret。"""
+    data = dict(row)
+    if not include_secrets:
+        data.pop("token_hash", None)
+        data.pop("csrf_secret", None)
+    return data
+
+
 class WebSessionStore:
-    """Web 會話存儲（與 ``AuthStore`` 共用同一個 auth.sqlite3，但獨立連線）。"""
+    """Web 會話存儲（與 ``AuthStore`` 共用同一個 auth.sqlite3，但獨立連線）。
+
+    Schema 只在建構時建立／升級；後續讀寫沿用自己的 autocommit 連線，**不加入**
+    呼叫方的交易。需要與審計同事務的上層，應自行在失敗時撤銷剛建立的會話。
+    """
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -173,7 +197,6 @@ class WebSessionStore:
         expires_at = moment + ttl
         idle_expires_at = min(moment + idle, expires_at)
         with self._connect() as connection:
-            self._ensure_schema(connection)
             connection.execute(
                 "INSERT INTO web_sessions"
                 " (token_hash, account_id, created_at, expires_at, last_seen,"
@@ -184,18 +207,19 @@ class WebSessionStore:
         return {"token": token, "csrf": csrf, "expires_at": _stamp(expires_at)}
 
     def resolve(self, token: object, *, now: datetime | str | None = None,
-                touch: bool = True) -> dict | None:
+                touch: bool = True, include_secrets: bool = False) -> dict | None:
         """查詢有效會話；無效（未知／已撤銷／過期）回 ``None``。
 
         ``touch=True``（預設）在有效時把 ``last_seen`` 與閒置期限順延，但閒置
-        期限不會越過絕對期限；``touch=False`` 供只讀校驗使用。
+        期限不會越過絕對期限；``touch=False`` 供只讀校驗使用。預設回傳的投影
+        不含 ``token_hash``／``csrf_secret``；需要比對 CSRF 的上層才傳
+        ``include_secrets=True``。
         """
         token_hash = _token_hash(token)
         if token_hash is None:
             return None
         moment = _moment(now)
         with self._connect() as connection:
-            self._ensure_schema(connection)
             row = connection.execute(
                 "SELECT * FROM web_sessions WHERE token_hash=?", (token_hash,)).fetchone()
             if row is None or row["revoked"]:
@@ -217,7 +241,7 @@ class WebSessionStore:
                 row = connection.execute(
                     "SELECT * FROM web_sessions WHERE token_hash=?",
                     (token_hash,)).fetchone()
-        return dict(row) if row is not None else None
+        return _projection(row, include_secrets) if row is not None else None
 
     @staticmethod
     def _idle_window(row: sqlite3.Row, expires_at: datetime | None) -> timedelta:
@@ -241,49 +265,47 @@ class WebSessionStore:
         return self.resolve(token, now=now, touch=True)
 
     def revoke(self, token: object) -> bool:
-        """撤銷單一會話；回傳是否確有一行由有效轉為撤銷（重複撤銷為 False）。"""
+        """撤銷單一會話；回傳是否確有一行由未撤銷轉為撤銷（重複撤銷為 False）。"""
         token_hash = _token_hash(token)
         if token_hash is None:
             return False
         with self._connect() as connection:
-            self._ensure_schema(connection)
             cursor = connection.execute(
                 "UPDATE web_sessions SET revoked=1"
                 " WHERE token_hash=? AND revoked=0", (token_hash,))
         return cursor.rowcount == 1
 
     def revoke_account(self, account_id: str) -> int:
-        """撤銷某賬號的全部有效會話；回傳被撤銷的行數（停用／改角色時使用）。"""
+        """撤銷某賬號的全部未撤銷會話；回傳被撤銷的行數（停用／改角色時使用）。"""
         account = _account_id(account_id)
         if account is None:
             return 0
         with self._connect() as connection:
-            self._ensure_schema(connection)
             cursor = connection.execute(
                 "UPDATE web_sessions SET revoked=1"
                 " WHERE account_id=? AND revoked=0", (account,))
         return cursor.rowcount
 
     def purge_expired(self, *, now: datetime | str | None = None) -> int:
-        """刪除已撤銷、絕對過期與閒置過期的會話；回傳刪除行數。"""
-        moment = _moment(now)
+        """刪除已撤銷、絕對過期與閒置過期的會話；回傳刪除行數。
+
+        以單一 SQL ``DELETE`` 完成；庫中時刻是本模組寫入的 UTC ISO-8601 同格式
+        字串，字典序即時間序。``datetime(...) IS NULL`` 額外把壞值視為過期
+        （fail closed），不讓畸形時間戳永久留在表內。
+        """
+        stamp = _stamp(_moment(now))
         with self._connect() as connection:
-            self._ensure_schema(connection)
-            doomed: list[str] = []
-            for row in connection.execute(
-                    "SELECT token_hash, expires_at, idle_expires_at, revoked"
-                    " FROM web_sessions"):
-                expires_at = _parse_stamp(row["expires_at"])
-                idle_expires_at = _parse_stamp(row["idle_expires_at"]) or expires_at
-                if (row["revoked"]
-                        or expires_at is None or moment >= expires_at
-                        or (idle_expires_at is not None and moment >= idle_expires_at)):
-                    doomed.append(row["token_hash"])
-            if doomed:
-                connection.executemany(
-                    "DELETE FROM web_sessions WHERE token_hash=?",
-                    [(token_hash,) for token_hash in doomed])
-        return len(doomed)
+            cursor = connection.execute(
+                "DELETE FROM web_sessions"
+                " WHERE revoked<>0"
+                "    OR expires_at IS NULL"
+                "    OR datetime(expires_at) IS NULL"
+                "    OR expires_at <= ?"
+                "    OR (idle_expires_at IS NOT NULL"
+                "        AND (datetime(idle_expires_at) IS NULL"
+                "             OR idle_expires_at <= ?))",
+                (stamp, stamp))
+        return cursor.rowcount
 
     @staticmethod
     def csrf_matches(expected: str, provided: str) -> bool:
@@ -293,3 +315,29 @@ class WebSessionStore:
         if not expected or not provided:
             return False
         return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
+
+
+def identity_from_session(raw_token: object, sessions: WebSessionStore,
+                          auth_store: AuthStore, *, now: datetime | str | None = None
+                          ) -> Identity | None:
+    """Cookie 會話的組合守衛：有效會話 → 啟用中的服務端身份。
+
+    這是 Task 5 的 Cookie 認證應呼叫的入口（而非只呼叫 ``resolve``）：
+    ``resolve`` 只證明 token 本身有效；本函式再經 ``identity_for_account``
+    重新校驗賬號存在且未停用，令停用／刪號即時生效。未知、已撤銷、絕對或
+    閒置過期、賬號停用一律回 ``None``。``now`` 供測試注入。
+    """
+    row = sessions.resolve(raw_token, now=now, touch=True)
+    if row is None:
+        return None
+    return auth_store.identity_for_account(row["account_id"])
+
+
+def revoke_account_sessions(account_id: str, sessions: WebSessionStore) -> int:
+    """停用賬號／變更角色時的會話撤銷入口；回傳撤銷行數。
+
+    與 ``identity_from_session`` 成對使用：前者令現有會話立即失效，後者確保
+    即使漏撤銷也無法以停用賬號取得身份。Task 5 的 disable／role-change 路徑
+    應呼叫本函式（``AuthStore.set_disabled`` 不直接碰會話表）。
+    """
+    return sessions.revoke_account(account_id)
