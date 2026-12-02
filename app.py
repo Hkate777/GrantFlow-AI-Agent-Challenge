@@ -2,21 +2,30 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
 import io
 import ipaddress
 import json
 import os
+import re
+import secrets
 import sqlite3
 import sys
+import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from html import escape as html_escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import (FileResponse, JSONResponse, PlainTextResponse,
+                               RedirectResponse, Response)
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -27,12 +36,15 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE / "src"))
 
 from kkg import __version__
-from kkg.auth import AccountDisabled, AuthError, AuthStore, Forbidden, Identity
+from kkg import audit as audit_std
+from kkg.auth import (PLAN_ROLES, AccountDisabled, AuthError, AuthStore, Forbidden,
+                      Identity)
 from kkg.delivery import DeliveryWorker, MissingNotification, ensure_schema
 from kkg.guard import review_output, scan_prompt_injection
 from kkg.llm import MockLLM, get_llm
 from kkg.models import Finding, FindingType, Milestone, ReviewScore, Severity, identity_key
 from kkg.notice import env_number, select_transport
+from kkg.oidc import OIDCClient, OIDCConfig, OIDCError, new_state, pkce_pair
 from kkg.output_gate import gate_bundle, gate_directory, gate_text
 from kkg.pipeline import Pipeline, load_applications
 from kkg.privacy import scan_sensitive
@@ -41,6 +53,8 @@ from kkg.region import Region
 from kkg import script as script_std
 from kkg.serve import (IPReputation, RateLimiter, RuntimeConfig,
                        apply_security_headers, client_ip, security_event)
+from kkg.session import (DEFAULT_IDLE_HOURS, DEFAULT_TTL_HOURS, WebSessionStore,
+                         identity_from_session)
 from kkg.storage import CaseStore, MissingCase, WorkspaceConflict
 from kkg.submission import (MAX_FILES, MAX_FILE_BYTES, MAX_METADATA_BYTES, MAX_UPLOAD_BYTES,
                             message_id_of, read_message, read_metadata)
@@ -205,19 +219,294 @@ def _demo_scores() -> dict[str, list[ReviewScore]]:
     return reviews
 
 
-def _auth_guard(request: Request) -> Identity:
-    """全局認證閘：放行首頁/靜態/登入端點，其餘要求已認證身份（P0-06）。"""
-    if request.url.path in {"/", "/healthz", "/readyz", "/api/auth/login"} or request.url.path.startswith("/static"):
-        return Identity("anonymous", "匿名", "anonymous")
-    auth_store: AuthStore = request.app.state.auth
+# ---------- 認證／會話常量（規格 §4.2、§10） ----------
+SESSION_COOKIE = "grantflow_session"
+CSRF_COOKIE = "grantflow_csrf"
+OIDC_STATE_COOKIE = "grantflow_oidc_state"
+OIDC_STATE_TTL_SECONDS = 600
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_MIN_SESSION_SECRET = 32
+_WWW_AUTHENTICATE = {"WWW-Authenticate": 'Basic realm="GrantFlow", charset="UTF-8"'}
+_REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_ANONYMOUS = Identity("anonymous", "匿名", "anonymous")
+
+
+class LoginRequired(Exception):
+    """瀏覽器缺少會話：由例外處理器轉 302 ``/login``（API 仍回 401 JSON）。"""
+
+
+def _public_path(path: str, runtime: RuntimeConfig, oidc_configured: bool) -> bool:
+    """無需身份的公開路徑（規格 §4.2）。
+
+    本地口令登入端點在遠端模式預設關閉；但既有部署（尚未配置 OIDC）仍以
+    Basic／本地帳號為正式路徑，因此只有「遠端 ＋ 已配置機構登入」才把它從公開
+    路徑移除並由端點回 403——與 admin Basic 應急登入採同一企業模式界線。
+    """
+    if path in {"/", "/login", "/healthz", "/readyz"}:
+        return True
+    if path.startswith("/static"):
+        return True
+    if path in {"/auth/oidc/login", "/auth/oidc/callback"}:
+        return True
+    return path == "/api/auth/login" and not (runtime.remote_access and oidc_configured)
+
+
+def _wants_html(request: Request) -> bool:
+    """瀏覽器導覽（GET/HEAD 且 Accept 偏好 HTML）：401 應轉登入頁而非 JSON。
+
+    ``/api/`` 路徑一律回 401 JSON：程式化客戶端可能誤帶瀏覽器 Accept，API 契約
+    不因 Accept 而改變（規格 §10）。
+    """
+    if request.method not in {"GET", "HEAD"} or request.url.path.startswith("/api/"):
+        return False
+    return "text/html" in request.headers.get("accept", "").casefold()
+
+
+def _request_id(request: Request) -> str:
+    """只接受短且字元集受限的 ``X-Request-ID``，其他一律視為缺值。"""
+    value = (request.headers.get("x-request-id") or "").strip()
+    return value if _REQUEST_ID_PATTERN.fullmatch(value) else ""
+
+
+def _allow_local_admin() -> bool:
+    return os.environ.get("GRANTFLOW_ALLOW_LOCAL_ADMIN", "").strip().casefold() in {
+        "1", "true", "yes", "on"}
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes | None:
     try:
-        identity = auth_store.identity_from_header(request.headers.get("authorization"))
-    except AccountDisabled as exc:
-        raise HTTPException(403, str(exc)) from exc
-    except AuthError as exc:
-        raise HTTPException(401, str(exc),
-                            headers={"WWW-Authenticate": 'Basic realm="GrantFlow", charset="UTF-8"'}) from exc
+        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except (ValueError, TypeError):
+        return None
+
+
+def _sign_oidc_state(secret: str, payload: dict) -> str:
+    """為 OIDC 一次性狀態簽名（HMAC-SHA256，base64url，不含 padding）。"""
+    body = _b64url(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signature = hmac.new(secret.encode("utf-8"), body.encode("utf-8"),
+                         hashlib.sha256).digest()
+    return f"{body}.{_b64url(signature)}"
+
+
+def _open_oidc_state(secret: str, value: object) -> dict | None:
+    """驗簽並解析狀態 Cookie；任何格式、簽名或欄位問題一律回 ``None``。"""
+    if not isinstance(value, str):
+        return None
+    parts = value.split(".")
+    if len(parts) != 2:
+        return None
+    body, signature = parts
+    if not body or not signature:
+        return None
+    expected = hmac.new(secret.encode("utf-8"), body.encode("utf-8"),
+                        hashlib.sha256).digest()
+    provided = _b64url_decode(signature)
+    if provided is None or not hmac.compare_digest(expected, provided):
+        return None
+    raw = _b64url_decode(body)
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for key in ("state", "nonce", "verifier"):
+        if not isinstance(payload.get(key), str) or not payload[key]:
+            return None
+    expires_at = payload.get("exp")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return None
+    return payload
+
+
+def _resolve_session_secret(explicit: str | None, runtime: RuntimeConfig) -> str:
+    """簽名 Cookie 的密鑰：注入優先，其次環境變數，最後本機隨機產生。
+
+    遠端部署**可以**在缺少環境變數時退回隨機進程密鑰（否則既有本機/遠端測試與
+    單一 worker 的部署會直接起不來），但會明確警示：多 worker 或重啟後既有登入
+    會失效。環境變數有值但過短則視為設定錯誤（遠端直接拒絕啟動）。
+    """
+    if explicit is not None:
+        if not isinstance(explicit, str) or len(explicit) < _MIN_SESSION_SECRET:
+            raise ValueError(
+                f"session_secret 至少需 {_MIN_SESSION_SECRET} 個字元。")
+        return explicit
+    configured = (os.environ.get("GRANTFLOW_SESSION_SECRET") or "").strip()
+    if configured:
+        if len(configured) >= _MIN_SESSION_SECRET:
+            return configured
+        if runtime.remote_access:
+            raise ValueError(
+                f"GRANTFLOW_SESSION_SECRET 至少需 {_MIN_SESSION_SECRET} 個字元。")
+        print("[auth] GRANTFLOW_SESSION_SECRET 過短，本機模式改用隨機進程密鑰。")
+    print("[auth] 未設定 GRANTFLOW_SESSION_SECRET，已產生隨機進程密鑰；"
+          "重啟後既有登入會失效（多 worker 部署請明確設定）。")
+    return secrets.token_urlsafe(48)
+
+
+def _oidc_client_from_env() -> OIDCClient | None:
+    """由環境變數建立 OIDC 客戶端；三者缺一即視為未配置（規格 §4.1）。"""
+    issuer = (os.environ.get("GRANTFLOW_OIDC_ISSUER") or "").strip()
+    client_id = (os.environ.get("GRANTFLOW_OIDC_CLIENT_ID") or "").strip()
+    redirect_uri = (os.environ.get("GRANTFLOW_OIDC_REDIRECT_URI") or "").strip()
+    if not (issuer and client_id and redirect_uri):
+        if issuer or client_id or redirect_uri:
+            print("[auth] OIDC 配置不完整（需 issuer/client_id/redirect_uri），"
+                  "已視為未配置。")
+        return None
+    try:
+        config = OIDCConfig(
+            issuer=issuer,
+            client_id=client_id,
+            client_secret=(os.environ.get("GRANTFLOW_OIDC_CLIENT_SECRET") or "").strip(),
+            redirect_uri=redirect_uri,
+            scopes=((os.environ.get("GRANTFLOW_OIDC_SCOPES") or "").strip()
+                    or "openid profile email"),
+            allow_hs256=(os.environ.get("GRANTFLOW_OIDC_ALLOW_HS256", "")
+                         .strip().casefold() in {"1", "true", "yes", "on"}),
+        )
+    except ValueError as exc:
+        # 設定錯誤不帶憑據；維持可啟動但明確停用機構登入（其餘認證路徑不變）。
+        print(f"[auth] OIDC 配置無效，已停用機構登入：{exc}")
+        return None
+    return OIDCClient(config)
+
+
+def _oidc_failure(exc: OIDCError) -> tuple[int, str]:
+    """把協議例外映射成固定訊息：可達性問題 503，驗證問題 401。"""
+    text = str(exc)
+    if "無法連線" in text or "HTTP 5" in text:
+        return 503, "身分提供者暫時無法連線，請稍後再試。"
+    return 401, "登入驗證失敗，請重新登入。"
+
+
+_LOGIN_ERRORS = {
+    "not_provisioned": "此機構帳號尚未開通，請聯絡系統管理員。",
+    "invalid_state": "登入流程已逾時或狀態不符，請重新登入。",
+    "idp_unavailable": "身分提供者暫時無法連線，請稍後再試。",
+    "denied": "登入未完成（機構未授權或已取消）。",
+    "login_failed": "登入驗證失敗，請重新登入。",
+}
+
+
+def _login_page(oidc_configured: bool, error: str | None) -> str:
+    """最小登入頁：無外部資源、無內嵌腳本，錯誤訊息一律轉義（規格 §4.2）。"""
+    if oidc_configured:
+        action = '<p><a href="/auth/oidc/login">使用機構帳號登入</a></p>'
+        note = "<p>本工作台由機構單一登入（OIDC）管理。</p>"
+    else:
+        action = ""
+        note = ("<p>尚未配置機構單一登入（OIDC）。本機模式請以本地帳號登入："
+                "API 客戶端使用 HTTP Basic，或於 <code>/api/auth/login</code> 取得工作階段。</p>")
+    banner = ""
+    if error:
+        code = html_escape(error[:64], quote=True)
+        message = _LOGIN_ERRORS.get(error, "登入未完成，請重新嘗試。")
+        banner = f'<p role="alert">{html_escape(message)}（代碼：{code}）</p>'
+    return (
+        "<!doctype html>\n"
+        '<html lang="zh-Hant">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        "<title>登入 · GrantFlow</title>\n</head>\n<body>\n<main>\n"
+        "<h1>GrantFlow 工作台</h1>\n"
+        f"{note}\n{action}\n{banner}\n"
+        "</main>\n</body>\n</html>\n"
+    )
+
+
+def _audit_auth_event(request: Request, action: str, *, actor_id: str = "",
+                      actor_name: str = "", subject: str = "", detail: str = "") -> bool:
+    """在個案庫的寫事務內追加認證審計（規格 §6、§10）。
+
+    成功路徑必須檢查回傳值：審計寫入失敗時整個操作不可被當成成功（登入流程會
+    撤銷剛建立的會話並回 503）。拒絕事件（csrf_denied／access_denied）仍以拒絕
+    為主，不因審計不可用而放行或改寫狀態碼。
+    """
+    try:
+        with request.app.state.workspace.store.transaction(write=True) as connection:
+            audit_std.append(connection, actor_id=actor_id, actor_name=actor_name,
+                             action=action, subject=subject, detail=detail,
+                             request_id=_request_id(request))
+        return True
+    except (sqlite3.Error, ValueError) as exc:
+        # 只記錄例外類型：SQL 訊息可能含表名或參數，不進日誌/回應。
+        print(f"[auth] 審計寫入失敗（{action}）：{type(exc).__name__}")
+        return False
+
+
+def _cookie_identity(request: Request) -> Identity | None:
+    """Cookie 會話身份；未知/撤銷/過期/停用一律 ``None``（交由後續認證方式）。"""
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    state = request.app.state
+    try:
+        return identity_from_session(token, state.sessions, state.auth)
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def _auth_guard(request: Request) -> Identity:
+    """全局認證閘（P0-06；規格 §4.2 優先序：Cookie → Bearer → Basic）。
+
+    - 公開路徑直接放行（匿名身份），其餘一律要求已認證身份；
+    - Cookie 會話優先，失敗才看 Authorization（Bearer 會話 → Basic 憑據）；
+    - Cookie 認證的寫入請求必須帶 ``X-CSRF-Token`` 且與 ``grantflow_csrf``
+      常數時間相等（OIDC 回調為 GET，天然豁免）；Basic/Bearer 豁免；
+    - 企業模式（已配置 OIDC）下，admin Basic 應急登入僅限本機迴環，除非
+      ``GRANTFLOW_ALLOW_LOCAL_ADMIN=1``——未配置 OIDC 時 Basic 是唯一正式路徑。
+    """
+    path = request.url.path
+    runtime: RuntimeConfig = request.app.state.runtime
+    oidc_configured = request.app.state.oidc is not None
+    if path == "/api/auth/login" and runtime.remote_access and oidc_configured:
+        raise HTTPException(403, "遠端部署僅支援機構單一登入（OIDC）。")
+    if _public_path(path, runtime, oidc_configured):
+        request.state.identity = _ANONYMOUS
+        request.state.auth_kind = "anonymous"
+        return _ANONYMOUS
+
+    identity = _cookie_identity(request)
+    kind = "cookie" if identity is not None else ""
+    if identity is None:
+        authorization = request.headers.get("authorization")
+        try:
+            identity = request.app.state.auth.identity_from_header(authorization)
+        except AccountDisabled as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except AuthError as exc:
+            if _wants_html(request):
+                raise LoginRequired() from exc
+            raise HTTPException(401, str(exc), headers=_WWW_AUTHENTICATE) from exc
+        kind = ("bearer" if authorization and authorization.lower().startswith("bearer ")
+                else "basic")
+
+    if (kind == "basic" and identity.role == "admin"
+            and request.app.state.oidc is not None
+            and not _loopback(request) and not _allow_local_admin()):
+        _audit_auth_event(request, "access_denied", actor_id=identity.account_id,
+                          actor_name=identity.display_name, subject=identity.account_id,
+                          detail=f"reason=admin_basic_off_loopback path={path}")
+        raise HTTPException(403, "管理員應急登入僅限本機；請改用機構單一登入。")
+
+    if kind == "cookie" and request.method not in SAFE_METHODS:
+        expected = request.cookies.get(CSRF_COOKIE)
+        provided = request.headers.get("x-csrf-token")
+        if not WebSessionStore.csrf_matches(expected, provided):
+            _audit_auth_event(request, "csrf_denied", actor_id=identity.account_id,
+                              actor_name=identity.display_name,
+                              subject=identity.account_id,
+                              detail=f"method={request.method} path={path}")
+            raise HTTPException(403, "CSRF 驗證失敗，請重新整理頁面後再試。")
+
     request.state.identity = identity
+    request.state.auth_kind = kind
     return identity
 
 
@@ -225,8 +514,7 @@ def _require_identity(request: Request) -> Identity:
     """寫操作與導出強制已認證身份；操作者以服務端身分為準（前端自填 actor 不作授權/審計）。"""
     identity = getattr(request.state, "identity", None) or _auth_guard(request)
     if identity.account_id == "anonymous":
-        raise HTTPException(401, "請先登入。",
-                            headers={"WWW-Authenticate": 'Basic realm="GrantFlow", charset="UTF-8"'})
+        raise HTTPException(401, "請先登入。", headers=_WWW_AUTHENTICATE)
     return identity
 
 
@@ -302,10 +590,22 @@ def _notice_audit_callback(workspace: Workspace):
 
 def create_app(database: str | Path | None = None, configs: Path | None = None,
                runtime: RuntimeConfig | None = None,
-               start_worker: bool | None = None) -> FastAPI:
+               start_worker: bool | None = None,
+               oidc_client: OIDCClient | None = None,
+               session_secret: str | None = None) -> FastAPI:
     database = database or os.environ.get("GRANTFLOW_DB") or BASE / "output/grantflow.sqlite3"
     runtime = runtime or RuntimeConfig.from_env()
     auth_store = AuthStore(Path(database).parent / "auth.sqlite3")
+    # 簽名 Cookie 密鑰與會話存儲在啟動時一次決定：注入優先，其次環境變數，
+    # 本機模式才允許隨機進程密鑰（含明確警示）。
+    resolved_secret = _resolve_session_secret(session_secret, runtime)
+    sessions = WebSessionStore(Path(database).parent / "auth.sqlite3")
+    oidc = oidc_client if oidc_client is not None else _oidc_client_from_env()
+    auth_environment = dict(os.environ)
+    session_ttl, _ = env_number(auth_environment, "GRANTFLOW_SESSION_ABSOLUTE_HOURS",
+                                DEFAULT_TTL_HOURS, kind=float, minimum=0.1)
+    session_idle, _ = env_number(auth_environment, "GRANTFLOW_SESSION_IDLE_HOURS",
+                                 DEFAULT_IDLE_HOURS, kind=float, minimum=0.1)
     created = auth_store.ensure_defaults(os.environ.get("GRANTFLOW_BOOTSTRAP_PASSWORD"),
                                          demo=not runtime.remote_access)
     if runtime.remote_access:
@@ -390,6 +690,11 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     api.state.auth = auth_store  # P0-06：guard 與 auth 端點共用身份存儲
     api.state.workspace = workspace  # 通知端點（Task 6）與 lifespan 掛勾共用同一個工作台
     api.state.runtime = runtime
+    api.state.oidc = oidc                    # Task 5：機構單一登入客戶端（未配置為 None）
+    api.state.sessions = sessions            # Task 4 的 Web 會話存儲
+    api.state.session_secret = resolved_secret
+    # HTTPS 或遠端模式一律標記 Secure（規格 §4.2）；本機 demo 的 http 不標記。
+    secure_cookies = runtime.remote_access or runtime.https_only
     limiter = RateLimiter(runtime.rate_per_minute)
     reputation = IPReputation(runtime.auth_fail_limit, runtime.ban_minutes)
     log_directory = Path(database).parent
@@ -469,6 +774,13 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     async def role_denied(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=403)
 
+    @api.exception_handler(LoginRequired)
+    async def browser_login_required(_request, _exc):
+        """瀏覽器導覽缺會話 → 302 /login（API 客戶端仍收到 401 JSON）。"""
+        response = RedirectResponse("/login", status_code=302)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @api.get("/healthz")
     def healthz():
         """存活探測：證明進程在線，供容器協調器與反向代理使用。"""
@@ -487,6 +799,168 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     @api.get("/", response_class=FileResponse)
     def index():
         return FileResponse(BASE / "web/index.html")
+
+    # ---------- Task 5：登入頁、OIDC 授權碼流程與登出（規格 §4、§10） ----------
+
+    # 一次性 state 的上游防線：簽名 Cookie 已被清除時，這份進程內登記仍能擋下
+    # 「把同一枚 Cookie 重送」的重放。多進程部署時各 worker 各自登記，屬已知限制。
+    consumed_states: dict[str, float] = {}
+    consumed_states_lock = threading.Lock()
+
+    def _consume_oidc_state(value: str) -> bool:
+        """登記並檢查 state 是否已用過；過期項目順手清理。"""
+        moment = time.time()
+        with consumed_states_lock:
+            for used in [key for key, expires in consumed_states.items()
+                         if expires <= moment]:
+                consumed_states.pop(used, None)
+            if value in consumed_states:
+                return False
+            consumed_states[value] = moment + OIDC_STATE_TTL_SECONDS
+        return True
+
+    def _json_status(status: int, message: str) -> JSONResponse:
+        return JSONResponse({"detail": message}, status_code=status,
+                            headers={"Cache-Control": "no-store"})
+
+    def _clear_oidc_state(response):
+        response.delete_cookie(OIDC_STATE_COOKIE, path="/")
+        return response
+
+    @api.get("/login")
+    def login_page(error: str | None = None):
+        """最小登入頁：機構登入連結或本地帳號說明；錯誤以轉義文字呈現。"""
+        return Response(_login_page(oidc is not None, error),
+                        media_type="text/html; charset=utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+    @api.get("/auth/oidc/login")
+    def oidc_login():
+        """生成 state／nonce／PKCE，寫入簽名 Cookie 後 302 到授權端點。"""
+        if oidc is None:
+            return _json_status(404, "尚未配置機構單一登入（OIDC）。")
+        state_value = new_state()
+        nonce = new_state()
+        verifier, _challenge = pkce_pair()
+        try:
+            target = oidc.authorization_url(state_value, nonce, verifier)
+        except OIDCError as exc:
+            return _json_status(*_oidc_failure(exc))
+        payload = {"state": state_value, "nonce": nonce, "verifier": verifier,
+                   "exp": int(time.time()) + OIDC_STATE_TTL_SECONDS}
+        response = RedirectResponse(target, status_code=302)
+        response.set_cookie(OIDC_STATE_COOKIE, _sign_oidc_state(resolved_secret, payload),
+                            max_age=OIDC_STATE_TTL_SECONDS, httponly=True,
+                            samesite="lax", secure=secure_cookies, path="/")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @api.get("/auth/oidc/callback")
+    def oidc_callback(request: Request, code: str | None = None,
+                      state: str | None = None, error: str | None = None):
+        """校驗一次性 state／nonce，換 token、關聯預配賬號並建立 Web 會話。"""
+        if oidc is None:
+            return _json_status(404, "尚未配置機構單一登入（OIDC）。")
+        raw_state = request.cookies.get(OIDC_STATE_COOKIE)
+        payload = _open_oidc_state(resolved_secret, raw_state) if raw_state else None
+        reason = ""
+        if error:
+            reason = "idp_error"
+        elif payload is None:
+            reason = "state_missing"
+        elif not isinstance(state, str) or not hmac.compare_digest(
+                payload["state"].encode("utf-8"), state.encode("utf-8")):
+            reason = "state_mismatch"
+        elif payload["exp"] <= time.time():
+            reason = "state_expired"
+        elif not isinstance(code, str) or not code.strip():
+            reason = "code_missing"
+        if reason:
+            _audit_auth_event(request, "login_denied", detail=f"reason={reason} via=oidc")
+            if reason == "idp_error":
+                response = RedirectResponse("/login?error=denied", status_code=302)
+            else:
+                response = _json_status(401, "登入流程已失效或不符，請重新登入。")
+            return _clear_oidc_state(response)
+        if not _consume_oidc_state(payload["state"]):
+            _audit_auth_event(request, "login_denied", detail="reason=state_replay via=oidc")
+            return _clear_oidc_state(
+                _json_status(401, "登入流程已失效或不符，請重新登入。"))
+
+        try:
+            claims = oidc.exchange(code.strip(), payload["verifier"],
+                                   nonce=payload["nonce"], state=state)
+        except OIDCError as exc:
+            _audit_auth_event(request, "login_denied",
+                              detail="reason=token_exchange via=oidc")
+            return _clear_oidc_state(_json_status(*_oidc_failure(exc)))
+
+        subject = claims.get("sub")
+        if not isinstance(subject, str) or not subject.strip():
+            _audit_auth_event(request, "login_denied", detail="reason=missing_sub via=oidc")
+            return _clear_oidc_state(_json_status(401, "登入驗證失敗，請重新登入。"))
+        subject = subject.strip()
+        # 電郵只在 IdP 宣告已驗證時才用於首次關聯；未驗證電郵不得成為接管路徑。
+        email = claims.get("email") if claims.get("email_verified") is True else None
+        if not isinstance(email, str) or not email.strip():
+            email = None
+        account = auth_store.find_by_oidc(subject, email)
+        if account is None:
+            _audit_auth_event(request, "login_denied",
+                              detail="reason=not_provisioned via=oidc")
+            return _clear_oidc_state(
+                RedirectResponse("/login?error=not_provisioned", status_code=302))
+        if not (account.get("oidc_subject") or "").strip():
+            try:
+                auth_store.set_oidc_binding(account["id"], oidc_subject=subject, email=email)
+            except ValueError:
+                _audit_auth_event(request, "login_denied",
+                                  detail="reason=binding_conflict via=oidc")
+                return _clear_oidc_state(
+                    _json_status(409, "此機構帳號已綁定其他身份，請聯絡系統管理員。"))
+
+        session = sessions.create(account["id"], ttl_hours=session_ttl,
+                                  idle_hours=session_idle)
+        if not _audit_auth_event(request, "login_succeeded", actor_id=account["id"],
+                                 actor_name=account.get("display_name") or account["id"],
+                                 subject=account["id"], detail="via=oidc"):
+            # 審計不可用時不可留下無留痕的登入會話（Task 4 的交易補償契約）。
+            sessions.revoke(session["token"])
+            return _clear_oidc_state(_json_status(503, "登入記錄失敗，請稍後再試。"))
+
+        response = RedirectResponse("/", status_code=302)
+        max_age = int(session_ttl * 3600)
+        response.set_cookie(SESSION_COOKIE, session["token"], max_age=max_age,
+                            httponly=True, samesite="lax", secure=secure_cookies, path="/")
+        response.set_cookie(CSRF_COOKIE, session["csrf"], max_age=max_age,
+                            httponly=False, samesite="lax", secure=secure_cookies, path="/")
+        response.headers["Cache-Control"] = "no-store"
+        return _clear_oidc_state(response)
+
+    @api.post("/auth/logout")
+    def logout(request: Request, identity: Identity = Depends(_require_identity)):
+        """撤銷 Web 會話、清除 Cookie 並寫入審計（Cookie 回 204，其餘回 200 JSON）。"""
+        kind = getattr(request.state, "auth_kind", "")
+        revoked = False
+        if kind == "cookie":
+            token = request.cookies.get(SESSION_COOKIE)
+            if token:
+                revoked = sessions.revoke(token)
+        audit_ok = _audit_auth_event(request, "logout", actor_id=identity.account_id,
+                                     actor_name=identity.display_name,
+                                     subject=identity.account_id,
+                                     detail=f"kind={kind} revoked={int(revoked)}")
+        if not audit_ok:
+            response = _json_status(503, "登出記錄失敗，請稍後再試。")
+        elif kind == "cookie":
+            response = Response(status_code=204)
+        else:
+            response = JSONResponse({"detail": "已登出。", "revoked": revoked})
+        if kind == "cookie":
+            response.delete_cookie(SESSION_COOKIE, path="/")
+            response.delete_cookie(CSRF_COOKIE, path="/")
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @api.get("/api/programs")
     def programs():
@@ -937,35 +1411,61 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
 
     # ---------- P0-06：身份端點 ----------
     @api.get("/api/auth/me")
-    def me(identity: Identity = Depends(_require_identity)):
-        return {"account_id": identity.account_id, "display_name": identity.display_name, "role": identity.role}
+    def me(request: Request, identity: Identity = Depends(_require_identity)):
+        """當前身份：認證方式與計劃成員角色（供前端顯示與計劃過濾）。
+
+        ``plan_roles`` 只回「已配置計劃 × 白名單角色」的成員身份；成員表的髒資料
+        （例如直接寫入的 ``admin``）不會被當成授權或顯示成角色。
+        """
+        memberships = auth_store.plan_roles(identity.account_id)
+        plan_roles = {plan_id: role for plan_id, role in sorted(memberships.items())
+                      if plan_id in workspace.programs and role in PLAN_ROLES}
+        return {"account_id": identity.account_id,
+                "display_name": identity.display_name,
+                "role": identity.role,
+                "auth_kind": getattr(request.state, "auth_kind", "basic"),
+                "plan_roles": plan_roles}
 
     @api.post("/api/auth/login")
     def login(data: LoginInput):
+        """本地口令登入（企業模式下僅非遠端可用；其餘遠端部署保留給 Basic 客戶端）。"""
+        if api.state.runtime.remote_access and api.state.oidc is not None:
+            raise HTTPException(403, "遠端部署僅支援機構單一登入（OIDC）。")
         try:
             identity = auth_store.verify_login(data.username, data.password)
         except AuthError as exc:
-            raise HTTPException(401, str(exc),
-                                headers={"WWW-Authenticate": 'Basic realm="GrantFlow", charset="UTF-8"'}) from exc
+            raise HTTPException(401, str(exc), headers=_WWW_AUTHENTICATE) from exc
         token = auth_store.create_session(identity)
         return {"token": token, "account_id": identity.account_id,
                 "display_name": identity.display_name, "role": identity.role}
 
     @api.get("/api/auth/accounts")
-    def auth_accounts(identity: Identity = Depends(_require_identity)):
+    def auth_accounts(request: Request, identity: Identity = Depends(_require_identity)):
         if identity.role != "admin":
+            _audit_auth_event(request, "access_denied", actor_id=identity.account_id,
+                              actor_name=identity.display_name,
+                              subject=identity.account_id,
+                              detail="reason=accounts_requires_admin")
             raise Forbidden("僅管理員可查看賬戶清單。")
         return auth_store.list_accounts()
 
     @api.post("/api/auth/disable")
-    def auth_disable(data: DisableInput, identity: Identity = Depends(_require_identity)):
+    def auth_disable(request: Request, data: DisableInput,
+                     identity: Identity = Depends(_require_identity)):
         if identity.role != "admin":
+            _audit_auth_event(request, "access_denied", actor_id=identity.account_id,
+                              actor_name=identity.display_name,
+                              subject=identity.account_id,
+                              detail="reason=disable_requires_admin")
             raise Forbidden("僅管理員可停用賬戶。")
         if data.username.casefold() == identity.account_id:
             raise ValueError("不可停用當前登入的管理員賬號。")
         found = auth_store.set_disabled(data.username, disabled=not data.restore)
         if not found:
             raise MissingCase("找不到該賬號。")
+        if not data.restore:
+            # 停用即時生效：除既有 Bearer 會話外，一併撤銷全部 Web 會話。
+            sessions.revoke_account(data.username)
         return {"username": data.username.casefold(), "disabled": not data.restore}
 
     api.mount("/static", StaticFiles(directory=BASE / "web", check_dir=False), name="static")
