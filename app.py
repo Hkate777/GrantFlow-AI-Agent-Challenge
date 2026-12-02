@@ -243,12 +243,12 @@ class LoginRequired(Exception):
     """瀏覽器缺少會話：由例外處理器轉 302 ``/login``（API 仍回 401 JSON）。"""
 
 
-def _public_path(path: str, runtime: RuntimeConfig, oidc_configured: bool) -> bool:
+def _public_path(path: str, runtime: RuntimeConfig) -> bool:
     """無需身份的公開路徑（規格 §4.2）。
 
-    本地口令登入端點在遠端模式預設關閉；但既有部署（尚未配置 OIDC）仍以
-    Basic／本地帳號為正式路徑，因此只有「遠端 ＋ 已配置機構登入」才把它從公開
-    路徑移除並由端點回 403——與 admin Basic 應急登入採同一企業模式界線。
+    遠端模式一律關閉本地口令登入端點，只有明確設定
+    ``GRANTFLOW_ALLOW_LOCAL_LOGIN=1``（尚未遷移到 OIDC 的舊部署）才保留；本機
+    模式不受影響。
     """
     if path in {"/", "/login", "/healthz", "/readyz"}:
         return True
@@ -256,7 +256,8 @@ def _public_path(path: str, runtime: RuntimeConfig, oidc_configured: bool) -> bo
         return True
     if path in {"/auth/oidc/login", "/auth/oidc/callback"}:
         return True
-    return path == "/api/auth/login" and not (runtime.remote_access and oidc_configured)
+    return path == "/api/auth/login" and (not runtime.remote_access
+                                          or _allow_local_login())
 
 
 def _wants_html(request: Request) -> bool:
@@ -279,6 +280,25 @@ def _request_id(request: Request) -> str:
 def _allow_local_admin() -> bool:
     return os.environ.get("GRANTFLOW_ALLOW_LOCAL_ADMIN", "").strip().casefold() in {
         "1", "true", "yes", "on"}
+
+
+def _allow_local_login() -> bool:
+    """遠端模式是否明確允許本地口令登入（退役前的兼容開關）。"""
+    return os.environ.get("GRANTFLOW_ALLOW_LOCAL_LOGIN", "").strip().casefold() in {
+        "1", "true", "yes", "on"}
+
+
+def _effective_loopback(request: Request, runtime: RuntimeConfig) -> bool:
+    """以**有效客戶端 IP** 判斷迴環（信任代理時讀 X-Forwarded-For 最右值）。
+
+    admin Basic 應急登入必須用這個判斷而非 ``request.client.host``：反向代理
+    後面所有請求的對端都是代理本身，只看 TCP 對端會把遠端來源誤判成本機。
+    """
+    try:
+        return ipaddress.ip_address(
+            client_ip(request, trust_proxy=runtime.trust_proxy)).is_loopback
+    except ValueError:
+        return False
 
 
 def _b64url(data: bytes) -> str:
@@ -358,30 +378,50 @@ def _resolve_session_secret(explicit: str | None, runtime: RuntimeConfig) -> str
     return secrets.token_urlsafe(48)
 
 
-def _oidc_client_from_env() -> OIDCClient | None:
-    """由環境變數建立 OIDC 客戶端；三者缺一即視為未配置（規格 §4.1）。"""
-    issuer = (os.environ.get("GRANTFLOW_OIDC_ISSUER") or "").strip()
-    client_id = (os.environ.get("GRANTFLOW_OIDC_CLIENT_ID") or "").strip()
-    redirect_uri = (os.environ.get("GRANTFLOW_OIDC_REDIRECT_URI") or "").strip()
+_OIDC_ENV_NAMES = ("GRANTFLOW_OIDC_ISSUER", "GRANTFLOW_OIDC_CLIENT_ID",
+                   "GRANTFLOW_OIDC_REDIRECT_URI", "GRANTFLOW_OIDC_CLIENT_SECRET",
+                   "GRANTFLOW_OIDC_SCOPES", "GRANTFLOW_OIDC_ALLOW_HS256")
+
+
+def _oidc_client_from_env(runtime: RuntimeConfig) -> OIDCClient | None:
+    """由環境變數建立 OIDC 客戶端；遠端部署的錯誤配置一律 fail closed。
+
+    只要有任何一個 ``GRANTFLOW_OIDC_*`` 被設定，就代表部署**意圖**使用 SSO：
+    此時配置不完整或無效必須拒絕啟動（遠端），否則一個錯字會讓遠端悄悄退回
+    本地口令登入與非本機 admin Basic，等於把企業模式降級成本機模式。本機模式
+    仍只警示並停用 SSO，方便開發。
+
+    例外訊息只描述欄位與規則，不含 issuer／密鑰等任何值。
+    """
+    values = {name: (os.environ.get(name) or "").strip() for name in _OIDC_ENV_NAMES}
+    if not any(values.values()):
+        return None
+    issuer = values["GRANTFLOW_OIDC_ISSUER"]
+    client_id = values["GRANTFLOW_OIDC_CLIENT_ID"]
+    redirect_uri = values["GRANTFLOW_OIDC_REDIRECT_URI"]
     if not (issuer and client_id and redirect_uri):
-        if issuer or client_id or redirect_uri:
-            print("[auth] OIDC 配置不完整（需 issuer/client_id/redirect_uri），"
-                  "已視為未配置。")
+        message = ("GRANTFLOW_OIDC_* 設定不完整：需 ISSUER／CLIENT_ID／REDIRECT_URI "
+                   "三者齊備。")
+        if runtime.remote_access:
+            raise RuntimeError(message + "遠端部署拒絕以半套 SSO 配置啟動。")
+        print(f"[auth] {message}已視為未配置（本機模式）。")
         return None
     try:
         config = OIDCConfig(
             issuer=issuer,
             client_id=client_id,
-            client_secret=(os.environ.get("GRANTFLOW_OIDC_CLIENT_SECRET") or "").strip(),
+            client_secret=values["GRANTFLOW_OIDC_CLIENT_SECRET"],
             redirect_uri=redirect_uri,
-            scopes=((os.environ.get("GRANTFLOW_OIDC_SCOPES") or "").strip()
-                    or "openid profile email"),
-            allow_hs256=(os.environ.get("GRANTFLOW_OIDC_ALLOW_HS256", "")
-                         .strip().casefold() in {"1", "true", "yes", "on"}),
+            scopes=values["GRANTFLOW_OIDC_SCOPES"] or "openid profile email",
+            allow_hs256=values["GRANTFLOW_OIDC_ALLOW_HS256"].casefold()
+            in {"1", "true", "yes", "on"},
         )
     except ValueError as exc:
-        # 設定錯誤不帶憑據；維持可啟動但明確停用機構登入（其餘認證路徑不變）。
-        print(f"[auth] OIDC 配置無效，已停用機構登入：{exc}")
+        message = ("GRANTFLOW_OIDC_* 設定無效：issuer 必須是 https（或本機迴環 http），"
+                   "且必填欄位不可為空。")
+        if runtime.remote_access:
+            raise RuntimeError(message + "遠端部署拒絕啟動。") from exc
+        print(f"[auth] {message}已停用機構登入（本機模式）。")
         return None
     return OIDCClient(config)
 
@@ -467,15 +507,15 @@ def _auth_guard(request: Request) -> Identity:
     - Cookie 會話優先，失敗才看 Authorization（Bearer 會話 → Basic 憑據）；
     - Cookie 認證的寫入請求必須帶 ``X-CSRF-Token`` 且與 ``grantflow_csrf``
       常數時間相等（OIDC 回調為 GET，天然豁免）；Basic/Bearer 豁免；
-    - 企業模式（已配置 OIDC）下，admin Basic 應急登入僅限本機迴環，除非
-      ``GRANTFLOW_ALLOW_LOCAL_ADMIN=1``——未配置 OIDC 時 Basic 是唯一正式路徑。
+    - 遠端模式的本地口令登入預設關閉（``GRANTFLOW_ALLOW_LOCAL_LOGIN=1`` 才開）；
+    - admin Basic 應急登入只允許**有效客戶端 IP** 為迴環，非迴環須明確設定
+      ``GRANTFLOW_ALLOW_LOCAL_ADMIN=1``（規格 §8：admin 應急、既有 API 客戶端保留）。
     """
     path = request.url.path
     runtime: RuntimeConfig = request.app.state.runtime
-    oidc_configured = request.app.state.oidc is not None
-    if path == "/api/auth/login" and runtime.remote_access and oidc_configured:
+    if path == "/api/auth/login" and runtime.remote_access and not _allow_local_login():
         raise HTTPException(403, "遠端部署僅支援機構單一登入（OIDC）。")
-    if _public_path(path, runtime, oidc_configured):
+    if _public_path(path, runtime):
         request.state.identity = _ANONYMOUS
         request.state.auth_kind = "anonymous"
         return _ANONYMOUS
@@ -496,12 +536,14 @@ def _auth_guard(request: Request) -> Identity:
                 else "basic")
 
     if (kind == "basic" and identity.role == "admin"
-            and request.app.state.oidc is not None
-            and not _loopback(request) and not _allow_local_admin()):
+            and not _effective_loopback(request, runtime)
+            and not _allow_local_admin()):
         _audit_auth_event(request, "access_denied", actor_id=identity.account_id,
                           actor_name=identity.display_name, subject=identity.account_id,
                           detail=f"reason=admin_basic_off_loopback path={path}")
-        raise HTTPException(403, "管理員應急登入僅限本機；請改用機構單一登入。")
+        raise HTTPException(403, "管理員應急登入僅限本機；"
+                                "非本機請改用機構單一登入或設定 "
+                                "GRANTFLOW_ALLOW_LOCAL_ADMIN=1。")
 
     if kind == "cookie" and request.method not in SAFE_METHODS:
         expected = request.cookies.get(CSRF_COOKIE)
@@ -706,7 +748,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     # 本機模式才允許隨機進程密鑰（含明確警示）。
     resolved_secret = _resolve_session_secret(session_secret, runtime)
     sessions = WebSessionStore(Path(database).parent / "auth.sqlite3")
-    oidc = oidc_client if oidc_client is not None else _oidc_client_from_env()
+    oidc = oidc_client if oidc_client is not None else _oidc_client_from_env(runtime)
     auth_environment = dict(os.environ)
     session_ttl, _ = env_number(auth_environment, "GRANTFLOW_SESSION_ABSOLUTE_HOURS",
                                 DEFAULT_TTL_HOURS, kind=float, minimum=0.1)
@@ -980,6 +1022,16 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         response.delete_cookie(OIDC_STATE_COOKIE, path="/")
         return response
 
+    def _callback_error(request: Request, status: int, message: str,
+                        error_code: str):
+        """回調失敗：瀏覽器（Accept: text/html）導回 ``/login?error=...``。
+
+        API 客戶端仍取得原本的 JSON 狀態碼（規格 §10：401/503 可讀訊息）。
+        """
+        if _wants_html(request):
+            return RedirectResponse(f"/login?error={error_code}", status_code=302)
+        return _json_status(status, message)
+
     @api.get("/login")
     def login_page(error: str | None = None):
         """最小登入頁：機構登入連結或本地帳號說明；錯誤以轉義文字呈現。"""
@@ -1029,16 +1081,23 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         elif not isinstance(code, str) or not code.strip():
             reason = "code_missing"
         if reason:
-            _audit_auth_event(request, "login_denied", detail=f"reason={reason} via=oidc")
+            # 只有真的帶著 state Cookie 的請求才記 login_denied：否則任何人對
+            # 公開回調端點亂打都能無限寫審計（與「審計不灌水」的邊界）。
+            if raw_state:
+                _audit_auth_event(request, "login_denied",
+                                  detail=f"reason={reason} via=oidc")
             if reason == "idp_error":
                 response = RedirectResponse("/login?error=denied", status_code=302)
             else:
-                response = _json_status(401, "登入流程已失效或不符，請重新登入。")
+                response = _callback_error(request, 401,
+                                           "登入流程已失效或不符，請重新登入。",
+                                           "invalid_state")
             return _clear_oidc_state(response)
         if not _consume_oidc_state(payload["state"]):
             _audit_auth_event(request, "login_denied", detail="reason=state_replay via=oidc")
             return _clear_oidc_state(
-                _json_status(401, "登入流程已失效或不符，請重新登入。"))
+                _callback_error(request, 401, "登入流程已失效或不符，請重新登入。",
+                                "invalid_state"))
 
         try:
             claims = oidc.exchange(code.strip(), payload["verifier"],
@@ -1046,12 +1105,17 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         except OIDCError as exc:
             _audit_auth_event(request, "login_denied",
                               detail="reason=token_exchange via=oidc")
-            return _clear_oidc_state(_json_status(*_oidc_failure(exc)))
+            status, message = _oidc_failure(exc)
+            return _clear_oidc_state(
+                _callback_error(request, status, message,
+                                "idp_unavailable" if status == 503 else "login_failed"))
 
         subject = claims.get("sub")
         if not isinstance(subject, str) or not subject.strip():
             _audit_auth_event(request, "login_denied", detail="reason=missing_sub via=oidc")
-            return _clear_oidc_state(_json_status(401, "登入驗證失敗，請重新登入。"))
+            return _clear_oidc_state(
+                _callback_error(request, 401, "登入驗證失敗，請重新登入。",
+                                "login_failed"))
         subject = subject.strip()
         # 電郵只在 IdP 宣告已驗證時才用於首次關聯；未驗證電郵不得成為接管路徑。
         email = claims.get("email") if claims.get("email_verified") is True else None
@@ -1070,7 +1134,9 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                 _audit_auth_event(request, "login_denied",
                                   detail="reason=binding_conflict via=oidc")
                 return _clear_oidc_state(
-                    _json_status(409, "此機構帳號已綁定其他身份，請聯絡系統管理員。"))
+                    _callback_error(request, 409,
+                                    "此機構帳號已綁定其他身份，請聯絡系統管理員。",
+                                    "login_failed"))
 
         session = sessions.create(account["id"], ttl_hours=session_ttl,
                                   idle_hours=session_idle)
@@ -1108,7 +1174,13 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         elif kind == "cookie":
             response = Response(status_code=204)
         else:
-            response = JSONResponse({"detail": "已登出。", "revoked": revoked})
+            # Bearer／Basic 沒有可撤銷的伺服器端會話（本階段不保留 token 撤銷表）：
+            # 不要回一個假裝已撤銷的旗標，改為明示客戶端必須自行丟棄 token。
+            response = JSONResponse({
+                "detail": "已登出。Bearer token 請於客戶端丟棄；"
+                          "伺服器端不保存此 token 的撤銷狀態。",
+                "revoked": False,
+            })
         if kind == "cookie":
             response.delete_cookie(SESSION_COOKIE, path="/")
             response.delete_cookie(CSRF_COOKIE, path="/")
@@ -1809,14 +1881,28 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                 "plan_roles": plan_roles}
 
     @api.post("/api/auth/login")
-    def login(data: LoginInput):
-        """本地口令登入（企業模式下僅非遠端可用；其餘遠端部署保留給 Basic 客戶端）。"""
-        if api.state.runtime.remote_access and api.state.oidc is not None:
+    def login(request: Request, data: LoginInput):
+        """本地口令登入：完整實作路徑（含成功／失敗審計）。
+
+        遠端模式預設關閉，只有 ``GRANTFLOW_ALLOW_LOCAL_LOGIN=1``（尚未遷移的
+        舊部署）才開放；本機模式不受影響。
+        """
+        if api.state.runtime.remote_access and not _allow_local_login():
             raise HTTPException(403, "遠端部署僅支援機構單一登入（OIDC）。")
         try:
             identity = auth_store.verify_login(data.username, data.password)
         except AuthError as exc:
+            _audit_auth_event(
+                request, "login_denied",
+                detail=("reason=account_disabled via=local"
+                        if isinstance(exc, AccountDisabled)
+                        else "reason=invalid_credentials via=local"))
             raise HTTPException(401, str(exc), headers=_WWW_AUTHENTICATE) from exc
+        # 先審計再發 token：審計不可用時不可留下無留痕的登入會話（且無單一撤銷入口）。
+        if not _audit_auth_event(request, "login_succeeded", actor_id=identity.account_id,
+                                 actor_name=identity.display_name,
+                                 subject=identity.account_id, detail="via=local"):
+            raise HTTPException(503, "登入記錄失敗，請稍後再試。")
         token = auth_store.create_session(identity)
         return {"token": token, "account_id": identity.account_id,
                 "display_name": identity.display_name, "role": identity.role}

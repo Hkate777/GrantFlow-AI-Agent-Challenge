@@ -130,8 +130,9 @@ def test_foreign_origin_rejected_for_writes(tmp_path):
 
 
 def test_reverse_proxy_origin_matches_public_host(tmp_path, monkeypatch):
-    # 遠端模式不再建立弱口令演示賬號，改用管理員登入。
+    # 遠端模式不再建立弱口令演示賬號，改用管理員登入；遠端本地登入需明確開啟。
     monkeypatch.setenv("GRANTFLOW_BOOTSTRAP_PASSWORD", "admin-pass-123")
+    monkeypatch.setenv("GRANTFLOW_ALLOW_LOCAL_LOGIN", "1")
     config = RuntimeConfig(host="0.0.0.0", allowed_hosts=("grantflow.example.edu.hk",),
                            trust_proxy=True)
     client = TestClient(app.create_app(tmp_path / "cases.sqlite3", runtime=config),

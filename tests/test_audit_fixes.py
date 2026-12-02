@@ -122,6 +122,8 @@ def test_guard_heuristic_signals_are_labelled_as_hints():
 
 def test_remote_scores_bind_to_login_account(tmp_path, monkeypatch):
     monkeypatch.setenv("GRANTFLOW_BOOTSTRAP_PASSWORD", "admin-pass-123")
+    # 非迴環的 admin Basic 屬應急通道：遠端預設關閉，測試明確開啟。
+    monkeypatch.setenv("GRANTFLOW_ALLOW_LOCAL_ADMIN", "1")
     runtime = RuntimeConfig(host="0.0.0.0", allowed_hosts=("testserver",))
     client = TestClient(app.create_app(tmp_path / "cases.sqlite3", runtime=runtime),
                         client=("198.51.100.7", 41000))

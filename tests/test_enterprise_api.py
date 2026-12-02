@@ -139,8 +139,9 @@ def _make_app(tmp_path, *, oidc_client=None, runtime=None, database=None):
                           session_secret=SESSION_SECRET, start_worker=False)
 
 
-def _client(tmp_path, *, peer=LOOPBACK, **kwargs) -> TestClient:
-    return TestClient(_make_app(tmp_path, **kwargs), client=peer)
+def _client(tmp_path, *, peer=LOOPBACK, base_url="http://testserver",
+            **kwargs) -> TestClient:
+    return TestClient(_make_app(tmp_path, **kwargs), client=peer, base_url=base_url)
 
 
 def _basic(user: str, password: str) -> dict:
@@ -318,7 +319,8 @@ def test_callback_without_state_cookie_is_rejected(tmp_path, idp, oidc):
                           params={"code": "auth-code", "state": "any"},
                           follow_redirects=False)
     assert response.status_code == 401
-    assert "login_denied" in _actions(tmp_path / "cases.sqlite3")
+    # 沒有 state Cookie 的請求不寫 login_denied：公開端點不可被用來灌審計。
+    assert "login_denied" not in _actions(tmp_path / "cases.sqlite3")
 
 
 def test_callback_state_mismatch_is_rejected(tmp_path, idp, oidc):
@@ -436,6 +438,43 @@ def test_token_endpoint_error_is_401_and_hides_idp_body(tmp_path, idp, oidc):
     assert "login_denied" in _actions(tmp_path / "cases.sqlite3")
 
 
+def test_callback_nonce_mismatch_is_rejected(tmp_path, idp, oidc):
+    client = _client(tmp_path, oidc_client=oidc)
+    _provision(client)
+    start = _start_login(client)
+    _location, query = _auth_query(start)
+    _set_token(idp, "wrong-nonce")
+    response = client.get("/auth/oidc/callback",
+                          params={"code": "auth-code", "state": query["state"]},
+                          follow_redirects=False)
+    assert response.status_code == 401
+    events = _audit_events(tmp_path / "cases.sqlite3")
+    assert events[-1]["detail"].startswith("reason=token_exchange")
+
+
+def test_callback_missing_code_is_rejected_and_audited(tmp_path, idp, oidc):
+    client = _client(tmp_path, oidc_client=oidc)
+    start = _start_login(client)
+    _location, query = _auth_query(start)
+    response = client.get("/auth/oidc/callback",
+                          params={"state": query["state"]},
+                          follow_redirects=False)
+    assert response.status_code == 401
+    events = _audit_events(tmp_path / "cases.sqlite3")
+    assert events[-1]["detail"].startswith("reason=code_missing")
+
+
+def test_callback_html_failure_redirects_to_login(tmp_path, idp, oidc):
+    client = _client(tmp_path, oidc_client=oidc)
+    response = client.get("/auth/oidc/callback",
+                          params={"code": "auth-code", "state": "any"},
+                          headers={"Accept": "text/html"}, follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["location"] == "/login?error=invalid_state"
+    # 沒有 state Cookie：不寫 login_denied。
+    assert "login_denied" not in _actions(tmp_path / "cases.sqlite3")
+
+
 # ---------------------------------------------------------------------------
 # CSRF、登出與認證方式
 # ---------------------------------------------------------------------------
@@ -544,15 +583,94 @@ def test_local_password_login_allowed_locally(tmp_path):
     assert response.json()["account_id"] == "demo"
 
 
-def test_local_password_login_forbidden_in_remote_enterprise_mode(
-        tmp_path, oidc, monkeypatch):
+def test_remote_local_login_requires_explicit_legacy_flag(tmp_path, monkeypatch):
     monkeypatch.setenv("GRANTFLOW_BOOTSTRAP_PASSWORD", "admin-pass-123")
+    monkeypatch.delenv("GRANTFLOW_ALLOW_LOCAL_LOGIN", raising=False)
     runtime = RuntimeConfig(host="0.0.0.0", allowed_hosts=("testserver",))
-    client = _client(tmp_path, oidc_client=oidc, runtime=runtime,
-                     peer=REMOTE_PEER, database=tmp_path / "remote.sqlite3")
-    response = client.post("/api/auth/login",
-                           json={"username": "admin", "password": "admin-pass-123"})
-    assert response.status_code == 403
+    client = _client(tmp_path, runtime=runtime, peer=REMOTE_PEER,
+                     database=tmp_path / "remote-login.sqlite3")
+    body = {"username": "admin", "password": "admin-pass-123"}
+    assert client.post("/api/auth/login", json=body).status_code == 403
+
+    monkeypatch.setenv("GRANTFLOW_ALLOW_LOCAL_LOGIN", "1")
+    assert client.post("/api/auth/login", json=body).status_code == 200
+
+
+def test_remote_invalid_oidc_config_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRANTFLOW_OIDC_ISSUER", "https://idp.example")
+    runtime = RuntimeConfig(host="0.0.0.0", allowed_hosts=("testserver",))
+    # 只設定 issuer：代表部署意圖使用 SSO，遠端必須拒絕啟動而非退回本機登入。
+    with pytest.raises(RuntimeError):
+        app.create_app(tmp_path / "fail-incomplete.sqlite3", runtime=runtime,
+                       session_secret=SESSION_SECRET, start_worker=False)
+
+    monkeypatch.setenv("GRANTFLOW_OIDC_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("GRANTFLOW_OIDC_REDIRECT_URI", REDIRECT_URI)
+    monkeypatch.setenv("GRANTFLOW_OIDC_ISSUER", "http://idp.example")  # 非迴環 http
+    with pytest.raises(RuntimeError):
+        app.create_app(tmp_path / "fail-invalid.sqlite3", runtime=runtime,
+                       session_secret=SESSION_SECRET, start_worker=False)
+
+    # 本機模式仍是警示＋停用，不影響開發。
+    monkeypatch.delenv("GRANTFLOW_OIDC_ISSUER")
+    local = app.create_app(tmp_path / "fail-local.sqlite3",
+                           session_secret=SESSION_SECRET, start_worker=False)
+    assert local.state.oidc is None
+
+
+def test_proxied_admin_basic_uses_effective_client_ip(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRANTFLOW_BOOTSTRAP_PASSWORD", "admin-pass-123")
+    monkeypatch.delenv("GRANTFLOW_ALLOW_LOCAL_ADMIN", raising=False)
+    runtime = RuntimeConfig(host="0.0.0.0", allowed_hosts=("testserver",),
+                            trust_proxy=True)
+    client = _client(tmp_path, runtime=runtime, peer=LOOPBACK,
+                     database=tmp_path / "proxied.sqlite3")
+    basic = _basic("admin", "admin-pass-123")
+    # 直連迴環：沒有轉發標頭時有效 IP 仍是 127.0.0.1，屬合法應急通道。
+    assert client.get("/api/cases", headers=basic).status_code == 200
+
+    proxied = {**basic, "X-Forwarded-For": "198.51.100.7"}
+    assert client.get("/api/cases", headers=proxied).status_code == 403
+    monkeypatch.setenv("GRANTFLOW_ALLOW_LOCAL_ADMIN", "1")
+    assert client.get("/api/cases", headers=proxied).status_code == 200
+
+
+def test_remote_login_marks_session_and_csrf_cookies_secure(tmp_path, idp, oidc):
+    runtime = RuntimeConfig(host="0.0.0.0", allowed_hosts=("testserver",))
+    client = _client(tmp_path, oidc_client=oidc, runtime=runtime, peer=REMOTE_PEER,
+                     base_url="https://testserver",
+                     database=tmp_path / "remote-session.sqlite3")
+    _provision(client)
+    start, _query, callback = _login(client, idp)
+    assert callback.status_code == 302
+    assert "secure" in _cookie_header(start, app.OIDC_STATE_COOKIE).lower()
+    assert "secure" in _cookie_header(callback, app.SESSION_COOKIE).lower()
+    assert "secure" in _cookie_header(callback, app.CSRF_COOKIE).lower()
+
+
+def test_local_login_is_audited(tmp_path):
+    client = _client(tmp_path, database=tmp_path / "login-audit.sqlite3")
+    client.post("/api/auth/login", json={"username": "demo", "password": "demo"})
+    client.post("/api/auth/login", json={"username": "demo", "password": "wrong"})
+    events = _audit_events(tmp_path / "login-audit.sqlite3")
+    succeeded = [event for event in events if event["action"] == "login_succeeded"]
+    denied = [event for event in events if event["action"] == "login_denied"]
+    assert len(succeeded) == 1 and succeeded[0]["actor_id"] == "demo"
+    assert len(denied) == 1
+    assert denied[0]["detail"] == "reason=invalid_credentials via=local"
+
+
+def test_bearer_logout_does_not_claim_revocation(tmp_path):
+    client = _client(tmp_path, database=tmp_path / "logout-bearer.sqlite3")
+    token = client.post("/api/auth/login",
+                        json={"username": "demo", "password": "demo"}).json()["token"]
+    response = client.post("/auth/logout",
+                           headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["revoked"] is False
+    assert "客戶端丟棄" in body["detail"]
+
 
 
 def test_admin_basic_off_loopback_needs_explicit_flag(tmp_path, oidc, monkeypatch):
