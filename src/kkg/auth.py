@@ -436,6 +436,22 @@ class AuthStore:
     def _identity(self, row: sqlite3.Row) -> Identity:
         return Identity(row["id"], row["display_name"], row["role"])
 
+    def identity_for_account(self, account_id: str) -> Identity | None:
+        """由會話綁定的賬號解出身份；賬號不存在或已停用回 ``None``。
+
+        Web 會話只保存 account_id，每次請求都經此重新校驗，停用／刪號即時生效。
+        """
+        wanted = account_id.strip().casefold() if isinstance(account_id, str) else ""
+        if not wanted:
+            return None
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            row = connection.execute(
+                "SELECT * FROM accounts WHERE id=?", (wanted,)).fetchone()
+        if row is None or row["disabled"]:
+            return None
+        return self._identity(row)
+
     def verify_login(self, username: str, password: str) -> Identity:
         account_id = username.strip().casefold()
         with self._connect() as connection:
