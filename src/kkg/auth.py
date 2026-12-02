@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +25,20 @@ SESSION_TTL_HOURS = 12
 # 已驗證 Basic 憑據的短時快取：避免每請求重算 scrypt（約 27 ms/次）。
 # 只保存憑據的哈希與服務端身份，不保存口令；停用帳號時立即清空。
 BASIC_CACHE_TTL_SECONDS = 300
+
+# 計劃層角色：全局角色只保留 admin（全權）與 audit（只讀）兩個跨計劃例外，
+# 其餘一律以 `plan_members` 為準；全局角色僅作遷移與顯示兼容。
+PLAN_ROLES = ("operator", "reviewer", "approver", "finance")
+
+# 成員查詢一律帶上賬號公開資料，供管理界面直接展示（口令欄位絕不外洩）。
+_SELECT_MEMBERS = (
+    "SELECT m.plan_id, m.account_id, a.display_name, m.role, a.role AS global_role,"
+    " a.disabled, m.granted_by, m.granted_at"
+    " FROM plan_members m LEFT JOIN accounts a ON a.id = m.account_id")
+
+# OIDC 查找可回傳的賬號欄位：刻意不含 salt／password_hash。
+_PUBLIC_ACCOUNT_FIELDS = ("id", "display_name", "role", "disabled", "email",
+                          "oidc_subject", "created_at")
 
 
 class AuthError(Exception):
@@ -57,6 +72,29 @@ def verify_password(password: str, salt_hex: str, hash_hex: str) -> bool:
     except (ValueError, TypeError):
         return False
     return hmac.compare_digest(actual, expected)
+
+
+def normalise_plan_ids(program_ids: Iterable[str]) -> list[str]:
+    """正規化計劃清單：去空白、去重、保序。
+
+    遷移與回填的輸入若含空白或非文字，寧可早爆也不要寫入半套成員記錄，
+    因此非清單（含單一字串，會被逐字迭代）與空白編號一律拒絕。
+    """
+    if program_ids is None or isinstance(program_ids, str):
+        raise ValueError("program_ids 必須是計劃編號清單。")
+    plans: list[str] = []
+    for program_id in program_ids:
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise ValueError("program_ids 含空白或非文字的計劃編號。")
+        value = program_id.strip()
+        if value not in plans:
+            plans.append(value)
+    return plans
+
+
+def _public_account(row: sqlite3.Row) -> dict:
+    """賬號的公開投影（不含口令材料），供 OIDC 查找等上層使用。"""
+    return {key: row[key] for key in _PUBLIC_ACCOUNT_FIELDS}
 
 
 @dataclass(frozen=True)
@@ -93,7 +131,9 @@ class AuthStore:
                 salt TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
                 disabled INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                email TEXT,
+                oidc_subject TEXT
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token TEXT PRIMARY KEY,
@@ -102,7 +142,27 @@ class AuthStore:
                 expires_at TEXT NOT NULL,
                 revoked INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS plan_members (
+                plan_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                granted_by TEXT,
+                granted_at TEXT,
+                PRIMARY KEY (plan_id, account_id)
+            );
         """)
+        # 舊庫升級：只補欄位、不重建表（重建會丟失口令哈希與會話記錄）。
+        existing = {row["name"] for row in connection.execute("PRAGMA table_info(accounts)")}
+        for column in ("email", "oidc_subject"):
+            if column not in existing:
+                connection.execute(f"ALTER TABLE accounts ADD COLUMN {column} TEXT")
+        # 唯一性只約束「已綁定」的主體：NULL 與空字串都代表未綁定，可有多個。
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS accounts_oidc_subject_unique"
+            " ON accounts(oidc_subject)"
+            " WHERE oidc_subject IS NOT NULL AND oidc_subject <> ''")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS plan_members_account ON plan_members(account_id)")
 
     # ---------- 賬戶管理 ----------
 
@@ -171,6 +231,205 @@ class AuthStore:
         if any(account["id"] == "reviewer2_demo" for account in self.list_accounts()):
             return
         self.create_account("reviewer2_demo", "評審乙（演示）", "demo", role="reviewer")
+
+    # ---------- 計劃成員 ----------
+
+    def list_plan_members(self, plan_id: str) -> list[dict]:
+        """列出某計劃成員；附上顯示名、全局角色與停用狀態，供管理界面與遷移核對。"""
+        plan_id = plan_id.strip() if isinstance(plan_id, str) else ""
+        if not plan_id:
+            return []
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            return [dict(row) for row in connection.execute(
+                _SELECT_MEMBERS + " WHERE m.plan_id=? ORDER BY m.account_id", (plan_id,))]
+
+    def plan_role(self, plan_id: str, account_id: str) -> str | None:
+        """該賬號在該計劃的成員角色；非成員回 None（不涉及 admin/audit 例外）。"""
+        plan_id = plan_id.strip() if isinstance(plan_id, str) else ""
+        account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
+        if not plan_id or not account_id:
+            return None
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            row = connection.execute(
+                "SELECT role FROM plan_members WHERE plan_id=? AND account_id=?",
+                (plan_id, account_id)).fetchone()
+        return row["role"] if row else None
+
+    def plan_roles(self, account_id: str) -> dict[str, str]:
+        """該賬號的全部成員身份（plan_id → 成員角色），供可見計劃過濾使用。"""
+        account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
+        if not account_id:
+            return {}
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            return {row["plan_id"]: row["role"] for row in connection.execute(
+                "SELECT plan_id, role FROM plan_members WHERE account_id=? ORDER BY plan_id",
+                (account_id,))}
+
+    def grant_plan_member(self, plan_id: str, account_id: str, role: str,
+                          granted_by: str | None) -> dict:
+        """授予／變更計劃成員角色；同一 (plan_id, account_id) 只保留一行。
+
+        只接受四種計劃角色；admin／audit 是全局例外，不入成員表（避免「成員角色
+        寫 admin」這種可繞過全局角色的提權路徑）。停用賬號不得新授予或改授。
+        """
+        plan_id = plan_id.strip() if isinstance(plan_id, str) else ""
+        if not plan_id:
+            raise ValueError("計劃編號不可留空。")
+        if role not in PLAN_ROLES:
+            raise ValueError(f"計劃角色無效：{role}（可用：{'/'.join(PLAN_ROLES)}）。")
+        account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
+        granted_by = (str(granted_by).strip() or None) if granted_by is not None else None
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            account = connection.execute(
+                "SELECT id, disabled FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if account is None:
+                raise ValueError(f"賬號不存在：{account_id or '（空白）'}。")
+            if account["disabled"]:
+                raise ValueError(f"賬號已停用，無法授予計劃角色：{account_id}。")
+            connection.execute(
+                "INSERT INTO plan_members (plan_id, account_id, role, granted_by, granted_at)"
+                " VALUES (?,?,?,?,?)"
+                " ON CONFLICT(plan_id, account_id) DO UPDATE SET"
+                " role=excluded.role, granted_by=excluded.granted_by,"
+                " granted_at=excluded.granted_at",
+                (plan_id, account_id, role, granted_by,
+                 _now().isoformat(timespec="seconds")))
+            row = connection.execute(
+                _SELECT_MEMBERS + " WHERE m.plan_id=? AND m.account_id=?",
+                (plan_id, account_id)).fetchone()
+        return dict(row)
+
+    def revoke_plan_member(self, plan_id: str, account_id: str) -> bool:
+        """撤銷計劃成員；回傳是否確有一行被刪除（重複撤銷為 False）。"""
+        plan_id = plan_id.strip() if isinstance(plan_id, str) else ""
+        account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
+        if not plan_id or not account_id:
+            return False
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            cursor = connection.execute(
+                "DELETE FROM plan_members WHERE plan_id=? AND account_id=?",
+                (plan_id, account_id))
+        return cursor.rowcount == 1
+
+    def ensure_plan_members(self, program_ids: Iterable[str], *, dry_run: bool = False) -> int:
+        """遷移回填：把每個非 admin/audit 賬號按全局角色加入每個計劃，冪等。
+
+        只補「尚不存在的 (計劃, 賬號)」；已存在的成員角色一律不動——否則重跑遷移
+        會把管理員收窄過的角色改回全局角色，等同悄悄擴權。回傳新增行數（dry_run
+        時為「若執行會新增的行數」，不寫庫）。
+        """
+        plans = normalise_plan_ids(program_ids)
+        if not plans:
+            return 0
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            if dry_run:
+                return len(self._pending_memberships(connection, plans))
+            connection.execute("BEGIN IMMEDIATE")
+            pending: list[tuple[str, str, str]] = []
+            try:
+                pending = self._pending_memberships(connection, plans)
+                if pending:
+                    connection.executemany(
+                        "INSERT INTO plan_members"
+                        " (plan_id, account_id, role, granted_by, granted_at)"
+                        " VALUES (?,?,?,?,?)"
+                        " ON CONFLICT(plan_id, account_id) DO NOTHING",
+                        [(plan, account_id, role, "system",
+                          _now().isoformat(timespec="seconds"))
+                         for plan, account_id, role in pending])
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+        return len(pending)
+
+    @staticmethod
+    def _pending_memberships(connection: sqlite3.Connection,
+                             plans: Iterable[str]) -> list[tuple[str, str, str]]:
+        """尚不存在的 (計劃, 賬號, 角色) 三元組；admin/audit 等非計劃角色自動略過。
+
+        以全局角色為候選角色（規格 §7 的遷移映射）；查詢在呼叫方事務內執行，
+        確保「先查後寫」不會與併發寫者錯開。
+        """
+        accounts = [(row["id"], row["role"]) for row in connection.execute(
+            "SELECT id, role FROM accounts ORDER BY id") if row["role"] in PLAN_ROLES]
+        existing = {(row["plan_id"], row["account_id"]) for row in connection.execute(
+            "SELECT plan_id, account_id FROM plan_members")}
+        return [(plan, account_id, role)
+                for plan in plans
+                for account_id, role in accounts
+                if (plan, account_id) not in existing]
+
+    # ---------- OIDC 綁定 ----------
+
+    def set_oidc_binding(self, account_id: str, *, oidc_subject: str | None = None,
+                         email: str | None = None) -> bool:
+        """設定 OIDC 主體／電郵綁定；``None`` 表示不改動，空字串表示解除綁定。
+
+        回傳賬號是否存在。主體有部分唯一索引，重複綁定由 ``ValueError`` 明示
+        （而非讓上層看到 ``sqlite3.IntegrityError``）。
+        """
+        account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
+        if not account_id:
+            return False
+        assignments: list[str] = []
+        values: list[str] = []
+        if oidc_subject is not None:
+            if not isinstance(oidc_subject, str):
+                raise ValueError("OIDC 主體必須是文字。")
+            assignments.append("oidc_subject=?")
+            values.append(oidc_subject.strip())
+        if email is not None:
+            if not isinstance(email, str):
+                raise ValueError("電郵必須是文字。")
+            assignments.append("email=?")
+            values.append(email.strip())
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            if not assignments:
+                return connection.execute(
+                    "SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone() is not None
+            try:
+                cursor = connection.execute(
+                    f"UPDATE accounts SET {', '.join(assignments)} WHERE id=?",
+                    (*values, account_id))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("此 OIDC 主體已綁定其他賬號。") from exc
+        return cursor.rowcount == 1
+
+    def find_by_oidc(self, subject: str | None = None,
+                     email: str | None = None) -> dict | None:
+        """按主體優先、其次電郵（casefold）查找已啟用賬號；查無或已停用回 None。
+
+        主體是權威綁定：一旦命中（即使已停用）即定案，不改走電郵，避免「停用賬號
+        被另一個同電郵賬號接管」的歧義。電郵匹配不分大小寫（Unicode 亦適用）。
+        """
+        subject = subject.strip() if isinstance(subject, str) and subject.strip() else None
+        email = email.strip() if isinstance(email, str) and email.strip() else None
+        if not subject and not email:
+            return None
+        with self._connect() as connection:
+            self._ensure_schema(connection)
+            if subject:
+                row = connection.execute(
+                    "SELECT * FROM accounts WHERE oidc_subject=?", (subject,)).fetchone()
+                if row is not None:
+                    return None if row["disabled"] else _public_account(row)
+            if email:
+                wanted = email.casefold()
+                rows = connection.execute(
+                    "SELECT * FROM accounts WHERE email IS NOT NULL AND email <> ''"
+                    " ORDER BY id")
+                for row in rows:
+                    if row["email"].strip().casefold() == wanted:
+                        return None if row["disabled"] else _public_account(row)
+        return None
 
     # ---------- 認證 ----------
 

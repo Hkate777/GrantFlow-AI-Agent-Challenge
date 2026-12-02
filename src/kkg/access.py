@@ -1,0 +1,109 @@
+"""計劃成員授權（規格 §5）：每計劃角色判定、可見計劃與遷移回填。
+
+全局角色回答「這個人在機構裡做什麼」；本模組回答「他在哪個計劃裡做什麼」：
+
+- ``admin``：全部啟用計劃全權；
+- 全局 ``audit``：全部啟用計劃**只讀**；
+- 其他賬號：只看 ``plan_members`` 的成員角色，全局角色僅作顯示與遷移兼容。
+
+兩條容易寫錯的邊界，在此模組一次講清：
+
+1. **未配置的計劃一律拒絕**（含 admin）。授權只能對「存在的計劃」成立，
+   否則計劃設定移除後舊成員記錄會繼續放行。
+2. **``audit`` 的只讀不是「角色清單包含 audit」**：寫入檢查（``read=False``）
+   必須拒絕，即使呼叫方誤傳了 ``("audit",)`` 也不會通過；只有 ``read=True``
+   的讀取檢查才放行。反之，成員在 ``read=True`` 下可讀本計劃，但寫入仍須命中
+   指定角色。
+
+本模組不寫審計、不處理 HTTP：越權事件由呼叫方（``app``）在捕捉 ``Forbidden``
+後記帳，避免授權判定與審計寫入互相牽扯（也讓判定可被單獨測試）。
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+from .auth import PLAN_ROLES, AuthStore, Forbidden, Identity, normalise_plan_ids
+from .program import Program
+
+ADMIN = "admin"
+AUDIT = "audit"
+
+
+class AccessControl:
+    """以 ``AuthStore`` 的成員表＋全局角色判定每個計劃的有效角色。"""
+
+    def __init__(self, store: AuthStore, programs: dict[str, Program]):
+        self.store = store
+        # 拷貝一份：呼叫方日後改動原字典不應悄悄改變已建立的授權邊界。
+        self.programs = dict(programs)
+
+    def role_for(self, identity: Identity, program_id: str) -> str | None:
+        """有效角色：admin／audit／成員角色；未配置的計劃或非成員回 ``None``。"""
+        if program_id not in self.programs:
+            return None
+        if identity.role in (ADMIN, AUDIT):
+            return identity.role
+        return self.store.plan_role(program_id, identity.account_id)
+
+    def can(self, identity: Identity, program_id: str, *roles: str,
+            read: bool = False) -> bool:
+        """是否可執行：``read=True`` 為讀取檢查（成員與 audit 皆可讀）。"""
+        try:
+            self.require(identity, program_id, *roles, read=read)
+        except Forbidden:
+            return False
+        return True
+
+    def require(self, identity: Identity, program_id: str, *roles: str,
+                read: bool = False) -> str:
+        """要求指定角色，回傳有效角色；不足即 raise ``Forbidden``。
+
+        回傳值供呼叫方寫審計（例如 ``role=approver``），避免再查一次成員表。
+        """
+        role = self.role_for(identity, program_id)
+        if role is None:
+            raise self._forbidden(program_id, None, roles, read)
+        if role == ADMIN:
+            return role
+        if role == AUDIT:
+            if read:
+                return role
+            raise self._forbidden(program_id, role, roles, read)
+        if read or role in roles:
+            return role
+        raise self._forbidden(program_id, role, roles, read)
+
+    def visible_plans(self, identity: Identity) -> list[str]:
+        """可訪問的計劃編號（配置順序）：admin／audit 全部，其餘為成員計劃交集。"""
+        if identity.role in (ADMIN, AUDIT):
+            return list(self.programs)
+        memberships = self.store.plan_roles(identity.account_id)
+        return [plan_id for plan_id in self.programs if plan_id in memberships]
+
+    @staticmethod
+    def _forbidden(program_id: str, role: str | None, roles: Iterable[str],
+                   read: bool) -> Forbidden:
+        """越權訊息：指明計劃、所需權限與當前角色（不含個案內容，可安全記審計）。"""
+        need = "只讀" if read else ("、".join(roles) if roles else "計劃成員")
+        return Forbidden(f"計劃 {program_id} 需要權限：{need}"
+                         f"（當前角色：{role or '無'}）。")
+
+
+def backfill_plan_members(store: AuthStore, program_ids: Iterable[str],
+                          *, dry_run: bool = False) -> dict:
+    """遷移核心（規格 §7 第 2 步，CLI 由 Task 7 包裝）：回填計劃成員。
+
+    回傳 ``{"accounts": 符合條件的賬號數, "memberships": 候選成員總數,
+    "changed": 實際新增（dry_run 時為「會新增」）}``。``accounts`` 與
+    ``memberships`` 皆為**計劃集合的完整基數**，故重跑時 ``changed`` 為 0、
+    另外兩個數字不變——這正是冪等的可核對特徵。
+
+    只補缺失的 (計劃, 賬號)：已存在成員的角色不覆寫，避免重跑遷移把管理員
+    收窄過的角色改回全局角色。停用賬號仍建立成員記錄（停用只在登入與授予時
+    生效），重新啟用後即恢復原有訪問範圍。
+    """
+    plans = normalise_plan_ids(program_ids)
+    accounts = [row for row in store.list_accounts() if row["role"] in PLAN_ROLES]
+    changed = store.ensure_plan_members(plans, dry_run=dry_run)
+    return {"accounts": len(accounts), "memberships": len(accounts) * len(plans),
+            "changed": changed}
