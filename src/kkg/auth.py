@@ -71,7 +71,13 @@ _SCHEMA_STATEMENTS = (
         granted_at TEXT,
         PRIMARY KEY (plan_id, account_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS app_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
 )
+# 一次性遷移標記：計劃成員回填只做一次，之後的撤銷才不會被下一次啟動還原。
+_SEEDED_KEY = "plan_members_seeded"
 # 唯一性只約束「已綁定」的主體：NULL 與空字串都代表未綁定，可有多個。
 _INDEX_STATEMENTS = (
     "CREATE UNIQUE INDEX IF NOT EXISTS accounts_oidc_subject_unique"
@@ -358,35 +364,77 @@ class AuthStore:
 
     def ensure_plan_members(self, program_ids: Iterable[str], *,
                             connection: sqlite3.Connection | None = None,
-                            dry_run: bool = False) -> int:
-        """遷移回填：把每個非 admin/audit 賬號按全局角色加入每個計劃，冪等。
+                            dry_run: bool = False, once: bool = False,
+                            force: bool = False) -> int:
+        """遷移回填：把每個非 admin/audit 賬號按全局角色加入每個計劃。
 
-        只補「尚不存在的 (計劃, 賬號)」；已存在的成員角色一律不動——否則重跑遷移
+        只補「尚不存在的 (計劃, 賬號)」；已存在的成員角色一律不動——否則重跑回填
         會把管理員收窄過的角色改回全局角色，等同悄悄擴權。回傳新增行數（dry_run
         時為「若執行會新增的行數」，不寫庫）。
 
-        ``connection`` 由呼叫方提供時沿用它、**不自行 BEGIN／COMMIT**，讓 Task 7
-        能把建表、成員回填與創世審計放進同一交易；未提供時沿用自管交易。
+        **``once`` 是啟動語義**（規格 §7 的「一次性遷移」）：只要 ``app_meta`` 已
+        標記 ``plan_members_seeded``，或成員表已有任何一列，即視為此庫已完成遷移，
+        直接回 0 且不寫庫。這解決「撤銷成員後重啟即復活」的 fail-open：
+        ``DELETE /api/plans/{id}/members/{account}`` 沒有墓碑，若每次啟動都重新
+        回填，撤銷只是暫時的。成員表非空即跳過，也讓升級既有安裝時不會把管理員
+        收窄過的權限改回全局角色。
+
+        ``force=True`` 供遷移 CLI（Task 7）明確重跑，忽略標記。
+        ``connection`` 由呼叫方提供時沿用它、**不自行 BEGIN／COMMIT**。
         """
         plans = normalise_plan_ids(program_ids)
         if not plans:
             return 0
+        once = once and not force
         if connection is not None:
             self.ensure_schema(connection)
-            return self._backfill_memberships(connection, plans, dry_run=dry_run)
+            if once and self._migration_done(connection):
+                return 0
+            changed = self._backfill_memberships(connection, plans, dry_run=dry_run)
+            if once and not dry_run:
+                self._mark_seeded(connection)
+            return changed
         with self._connect() as own:
             self.ensure_schema(own)
+            if once and self._migration_done(own):
+                return 0
             if dry_run:
                 return len(self._pending_memberships(own, plans))
             own.execute("BEGIN IMMEDIATE")
             try:
+                # 取得寫鎖後重讀標記：兩個 worker 同時首次啟動時，只有先取鎖者回填。
+                if once and self._migration_done(own):
+                    own.execute("ROLLBACK")
+                    return 0
                 changed = self._backfill_memberships(own, plans, dry_run=False)
+                if once:
+                    self._mark_seeded(own)
                 own.execute("COMMIT")
             except BaseException:
                 if own.in_transaction:
                     own.execute("ROLLBACK")
                 raise
         return changed
+
+    @staticmethod
+    def _meta(connection: sqlite3.Connection, key: str) -> str | None:
+        """讀取 ``app_meta`` 標記；位置索引（呼叫方連線未必設 Row factory）。"""
+        row = connection.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def _migration_done(self, connection: sqlite3.Connection) -> bool:
+        """此庫是否已完成計劃成員遷移（已標記，或成員表已有任何一列）。"""
+        if self._meta(connection, _SEEDED_KEY):
+            return True
+        return connection.execute("SELECT 1 FROM plan_members LIMIT 1").fetchone() is not None
+
+    @staticmethod
+    def _mark_seeded(connection: sqlite3.Connection) -> None:
+        """標記成員回填已完成（與插入同一交易，失敗即一併回滾）。"""
+        connection.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_SEEDED_KEY, _now().isoformat(timespec="seconds")))
 
     def _backfill_memberships(self, connection: sqlite3.Connection, plans: Iterable[str],
                               *, dry_run: bool) -> int:

@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import sqlite3
 import time
+from email.message import EmailMessage
+from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
@@ -133,9 +136,11 @@ def oidc(idp):
 # App／Client 與流程輔助
 # ---------------------------------------------------------------------------
 
-def _make_app(tmp_path, *, oidc_client=None, runtime=None, database=None):
+def _make_app(tmp_path, *, oidc_client=None, runtime=None, database=None,
+              configs=None):
     return app.create_app(database or (tmp_path / "cases.sqlite3"),
                           runtime=runtime, oidc_client=oidc_client,
+                          configs=configs,
                           session_secret=SESSION_SECRET, start_worker=False)
 
 
@@ -919,11 +924,34 @@ def test_cross_plan_writes_are_forbidden_for_every_role(tmp_path):
           "periodic_reports": [], "disbursements": []}),
         ("rev-a", "post", f"/api/cases/{case_id}/scores",
          {"revision": revision, "criteria": {}}),
+        ("rev-a", "put", f"/api/cases/{case_id}/scores",
+         {"revision": revision, "scores": [{"reviewer": "X", "criteria": {}}]}),
         ("op-a", "post", f"/api/cases/{case_id}/notifications", None),
     )
     for user, method, path, payload in denials:
         response = client.request(method, path, json=payload, headers=_as(user))
         assert response.status_code == 403, (user, method, path, response.text)
+
+    # 讀取側的受限端點（通知預覽）與批次派發同樣受計劃閘限制。
+    assert client.get(f"/api/cases/{case_id}/notice-preview",
+                      headers=_as("op-a")).status_code == 403
+    for path in ("/api/notifications/preview", "/api/notifications/dispatch"):
+        response = client.post(path, json={"case_ids": [case_id]}, headers=_as("op-a"))
+        assert response.status_code == 403, (path, response.text)
+
+    # 郵件收件：計劃取自郵件內的申請表單，跨計劃同樣 403（同計劃則可收件）。
+    mail = EmailMessage()
+    mail["Subject"] = "Fixture mail"
+    mail.set_content("Application attached.")
+    mail.add_attachment(json.dumps(_metadata("MAIL-B", PLAN_B)).encode(),
+                        maintype="application", subtype="json", filename="application.json")
+    mail.add_attachment(b"requested_budget: 120000 HKD", maintype="text",
+                        subtype="plain", filename="proposal.txt")
+    attachment = {"message": ("application.eml", mail.as_bytes(), "message/rfc822")}
+    assert client.post("/api/mail", files=attachment,
+                       headers=_as("op-a")).status_code == 403
+    assert client.post("/api/mail", files=attachment,
+                       headers=_as("op-b")).status_code == 201
 
     # 反向控制：同一個請求換成該計劃的成員，授權通過並實際寫入（200）。
     allowed = client.post(f"/api/cases/{case_id}/resolution",
@@ -1087,10 +1115,18 @@ def test_audit_export_is_jsonl_and_bounded(tmp_path):
                        headers=_as("auditor")).text.splitlines() if line]
     assert all(row["seq"] > after for row in tail)
 
+    # limit 兩端都被夾住：下限 1、上限 10000（導出事件如實記下夾住後的值）。
+    lower = client.get("/api/audit/export", params={"limit": 0}, headers=_as("auditor"))
+    assert lower.status_code == 200
+    assert len(lower.text.splitlines()) == 1          # 0 → 1，不是「無上限」
+    assert [event for event in _audit_events(tmp_path / "cases.sqlite3")
+            if event["action"] == "audit_exported"][-1]["detail"].endswith("limit=1")
     capped = client.get("/api/audit/export", params={"limit": 999_999},
                         headers=_as("auditor"))
     assert capped.status_code == 200
     assert len(capped.text.splitlines()) <= 10_000
+    assert [event for event in _audit_events(tmp_path / "cases.sqlite3")
+            if event["action"] == "audit_exported"][-1]["detail"].endswith("limit=10000")
     assert "audit_exported" in _actions(tmp_path / "cases.sqlite3")
 
 
@@ -1148,3 +1184,100 @@ def test_audit_failure_rolls_back_case_write_and_returns_503(tmp_path, monkeypat
         assert connection.execute("SELECT COUNT(*) FROM cases").fetchone()[0] == 1
     assert [row["id"] for row in
             client.get("/api/cases", headers=_as("op-a")).json()] == [case["id"]]
+
+
+def test_membership_backfill_runs_once_and_revocations_stick(tmp_path):
+    """啟動回填是**一次性遷移**：撤銷的成員不得在下一次啟動被重新授予。"""
+    client = _enterprise(tmp_path)
+    demo = _basic("demo", "demo")
+    store = client.app.state.auth
+    # 新庫：demo 由啟動回填取得 A 計劃的經辦成員。
+    assert store.plan_role(PLAN_A, "demo") == "operator"
+    created = client.post("/api/cases",
+                          data={"metadata": json.dumps(_metadata("SEED-1"))},
+                          files=_files(), headers=demo)
+    assert created.status_code == 201, created.text
+    case_id = created.json()["id"]
+    assert client.get(f"/api/cases/{case_id}", headers=demo).status_code == 200
+
+    revoked = client.delete(f"/api/plans/{PLAN_A}/members/demo", headers=_as("ent-admin"))
+    assert revoked.status_code == 200, revoked.text
+    assert client.get(f"/api/cases/{case_id}", headers=demo).status_code == 403
+
+    # 重啟同一資料庫：回填不得補回（否則撤銷只是暫時的，屬 fail-open）。
+    reopened = _client(tmp_path, runtime=RuntimeConfig(auth_fail_limit=1000))
+    assert reopened.app.state.auth.plan_role(PLAN_A, "demo") is None
+    assert reopened.get(f"/api/cases/{case_id}", headers=demo).status_code == 403
+
+    # 全新資料庫仍會回填一次，讓演示／既有安裝可用。
+    fresh = _client(tmp_path / "fresh", runtime=RuntimeConfig(auth_fail_limit=1000))
+    assert fresh.app.state.auth.plan_role(PLAN_A, "demo") == "operator"
+
+
+def test_auditor_can_read_role_limited_notification_views(tmp_path):
+    """audit 的跨計劃只讀覆蓋通知記錄／預覽；reviewer 仍看不到（角色受限）。"""
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="NOTICE-READ-1")
+    for path in (f"/api/cases/{case_a['id']}/notifications",
+                 f"/api/cases/{case_a['id']}/notice-preview"):
+        assert client.get(path, headers=_as("auditor")).status_code == 200, path
+        assert client.get(path, headers=_as("rev-a")).status_code == 403, path
+
+
+def test_reviewer_not_assigned_denial_is_audited(tmp_path):
+    """評審未指派個案的 403 也入審計鏈（帳號、個案、計劃、方法、路徑）。"""
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="DENY-1")
+    assert client.get(f"/api/cases/{case_a['id']}",
+                      headers=_as("rev-a")).status_code == 403
+
+    events = [event for event in _audit_events(tmp_path / "cases.sqlite3")
+              if event["action"] == "access_denied"
+              and "reason=case_not_assigned" in event["detail"]]
+    assert events, "未指派個案的拒絕必須留下 access_denied"
+    assert events[-1]["subject"] == case_a["id"]
+    assert events[-1]["actor_id"] == "rev-a"
+    assert "plan=HK-ACC-2027" in events[-1]["detail"]
+    assert "method=GET" in events[-1]["detail"]
+    assert f"/api/cases/{case_a['id']}" in events[-1]["detail"]
+
+
+def test_retired_plan_notification_reads_for_admin_and_members(tmp_path):
+    """計劃配置移除後：admin 與持久形成員仍可讀通知記錄／預覽，非成員不行。"""
+    repo = Path(__file__).resolve().parents[1] / "configs"
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "program_demo.yaml").write_text(
+        (repo / "program_demo.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    runtime = RuntimeConfig(auth_fail_limit=1000)
+    client = _client(tmp_path, runtime=runtime, configs=configs)
+    store = client.app.state.auth
+    store.create_account("ent-admin", "企業管理員", ENTERPRISE_PASSWORD, role="admin")
+    store.create_account("op-b", "經辦乙", ENTERPRISE_PASSWORD, role="operator")
+    store.grant_plan_member(PLAN_B, "op-b", "operator", "admin")
+
+    demo = _basic("demo", "demo")
+    created = client.post("/api/cases",
+                          data={"metadata": json.dumps(_metadata("RETIRE-1"))},
+                          files=_files(), headers=demo)
+    assert created.status_code == 201, created.text
+    case_id = created.json()["id"]
+    assert client.get(f"/api/cases/{case_id}/notifications",
+                      headers=demo).status_code == 200
+
+    # 移除 A 的配置（只留 B）後重啟：歷史個案仍可查閱，但不能再寫。
+    (configs / "program_demo.yaml").unlink()
+    (configs / "campus_pilot.yaml").write_text(
+        (repo / "campus_pilot.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    reopened = _client(tmp_path, runtime=runtime, configs=configs)
+    admin = _as("ent-admin")
+    assert reopened.get(f"/api/cases/{case_id}", headers=admin).status_code == 200
+    assert reopened.get(f"/api/cases/{case_id}/notifications",
+                        headers=admin).status_code == 200
+    assert reopened.get(f"/api/cases/{case_id}/notice-preview",
+                        headers=admin).status_code == 200
+    # demo 的成員記錄仍在（計劃移除不刪成員），故讀取照舊；只有 B 成員的 op-b 不可讀。
+    assert reopened.get(f"/api/cases/{case_id}/notifications",
+                        headers=demo).status_code == 200
+    assert reopened.get(f"/api/cases/{case_id}/notifications",
+                        headers=_as("op-b")).status_code == 403

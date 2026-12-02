@@ -594,25 +594,30 @@ def _metadata_program(metadata: object) -> str:
 
 
 def _require_plan(identity: Identity, program_id: str, *roles: str,
-                  request: Request, read: bool = False) -> str:
+                  request: Request, read: bool = False,
+                  allow_audit: bool = False) -> str:
     """計劃級授權（規格 §5.2）：權限不足即 403，並先寫 ``access_denied`` 審計。
 
     ``read=True`` 是讀取檢查（計劃成員／audit／admin 皆可），用於詳情、導出、
     可追溯與管理報告；寫入檢查（預設）只放行命中 ``roles`` 的計劃成員，admin
-    全權、audit 一律拒絕（它的只讀只覆蓋讀取端點）。
+    全權、audit 一律拒絕。``allow_audit`` 給「角色受限的只讀端點」用（例如通知
+    預覽與逐案通知記錄：reviewer／finance 不可見，但 audit 的跨計劃只讀仍成立）。
 
     審計只記帳號、計劃、所需角色、方法與路徑，不含請求正文（規格 §10）；
     ``Forbidden`` 由 app 的例外處理器轉 403。回傳有效角色供呼叫方參考。
     """
     access = request.app.state.access
-    if read and program_id not in access.programs:
-        # 計劃設定已被移除（歷史個案）：仍按**持久形成員記錄**允許讀取，與既有
-        # 「已移除計劃的歷史個案仍可查閱與導出」一致；寫入一律拒絕——沒有當前
-        # 規則可作為授權依據。admin／audit 照舊（全權／跨計劃只讀）。
-        if identity.role in ("admin", "audit"):
+    if identity.role == "audit" and (read or allow_audit):
+        # audit 是跨計劃只讀：不經成員角色，但只限讀取與只讀清單入口。
+        return "audit"
+    if program_id not in access.programs:
+        # 計劃設定已被移除（歷史個案）：讀取仍按**持久形成員記錄**或 admin 放行，
+        # 與既有「已移除計劃的歷史個案仍可查閱與導出」一致；寫入一律拒絕——
+        # 沒有當前規則可作為授權依據。``allow_audit`` 的只讀端點同樣適用。
+        if (read or allow_audit) and (
+                identity.role == "admin"
+                or access.store.plan_role(program_id, identity.account_id) in PLAN_ROLES):
             return identity.role
-        if access.store.plan_role(program_id, identity.account_id) in PLAN_ROLES:
-            return "retired"
     try:
         return access.require(identity, program_id, *roles, read=read)
     except Forbidden as exc:
@@ -660,7 +665,8 @@ def _require_admin(request: Request, identity: Identity, *, action: str) -> None
         return
     _audit_auth_event(request, "access_denied", actor_id=identity.account_id,
                       actor_name=identity.display_name, subject=identity.account_id,
-                      detail=f"reason={action}_requires_admin path={request.url.path}")
+                      detail=(f"reason={action}_requires_admin path={request.url.path} "
+                              f"method={request.method}"))
     raise Forbidden("僅管理員可執行此操作。")
 
 
@@ -670,7 +676,8 @@ def _require_audit_reader(request: Request, identity: Identity, *, action: str) 
         return
     _audit_auth_event(request, "access_denied", actor_id=identity.account_id,
                       actor_name=identity.display_name, subject=identity.account_id,
-                      detail=f"reason={action}_requires_auditor path={request.url.path}")
+                      detail=(f"reason={action}_requires_auditor path={request.url.path} "
+                              f"method={request.method}"))
     raise Forbidden("僅管理員或審計員可查閱審計記錄。")
 
 
@@ -709,19 +716,29 @@ def _blind(detail: dict, identity: Identity) -> dict:
     return {**detail, "findings": masked, "scores": mine, "assessment": assessment}
 
 
-def _require_case_access(detail: dict, identity: Identity) -> None:
+def _require_case_access(detail: dict, identity: Identity,
+                         request: Request | None = None) -> None:
     """P0-03 個案級授權：評審角色只可查閱「已指派且未迴避」的個案。
 
     經辦、主管、財務與 admin 屬機構內部職責，讀取範圍不變；評審多為外部或
-    兼任人員，以個案指派作為最小授權範圍——詳情、評審包、可追溯物料與管理
-    報告一律同受此限。升級前的舊個案沒有 assignments 鍵，等同未指派。
+    兼任人員，以個案指派作為最小授權範圍——詳情、評審包、可追溯物料、管理
+    報告與評分通道一律同受此限。升級前的舊個案沒有 assignments 鍵，等同未指派。
+    拒絕時一併寫 ``access_denied``（帳號、個案、計劃、方法、路徑），方便事後
+    追查「誰試圖存取未指派的個案」。
     """
     if identity.role != "reviewer":
         return
     rows = detail.get("assignments") or []
-    if not any(row.get("reviewer_id") == identity.account_id and row.get("status") != "recused"
-               for row in rows):
-        raise Forbidden("此個案未指派給你，或你已申報迴避，無法查閱。")
+    if any(row.get("reviewer_id") == identity.account_id and row.get("status") != "recused"
+           for row in rows):
+        return
+    if request is not None:
+        _audit_auth_event(
+            request, "access_denied", actor_id=identity.account_id,
+            actor_name=identity.display_name, subject=str(detail.get("id", "")),
+            detail=(f"reason=case_not_assigned plan={detail.get('program_id') or '-'} "
+                    f"path={request.url.path} method={request.method}"))
+    raise Forbidden("此個案未指派給你，或你已申報迴避，無法查閱。")
 
 
 def _notice_audit_callback(workspace: Workspace):
@@ -776,9 +793,11 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     # 計劃級授權（規格 §5）：以成員表＋全局角色判定每個計劃的有效角色；
     # 授權用計劃快照因此必須在 workspace 建好之後建立。
     access = AccessControl(auth_store, workspace.programs)
-    # 啟動時回填成員（冪等）：升級前的賬號按全局角色加入既有計劃，既有行為不中斷；
-    # 已存在的成員角色不覆寫（重跑不會把管理員收窄過的角色改回全局角色）。
-    auth_store.ensure_plan_members(list(workspace.programs))
+    # 成員回填是**一次性遷移**（once=True）：新庫按全局角色建立成員，之後啟動不再
+    # 補回缺失的 (計劃, 賬號)。否則 `DELETE /api/plans/{id}/members/{account}` 撤銷
+    # 的成員會在下次啟動被重新授予（fail-open）。成員表非空的既有安裝一律跳過，
+    # 遷移 CLI 需要重跑時明確傳 force=True。
+    auth_store.ensure_plan_members(list(workspace.programs), once=True)
 
     # 通知傳送端只解析一次：lifespan 的 worker 與端點共用同一實例。
     outbox_dir = Path(os.environ.get("GRANTFLOW_OUTBOX_DIR")
@@ -849,21 +868,6 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                        identity: Identity = Depends(_require_identity)) -> Identity:
             _require_plan(identity, workspace.case_program(case_id), *roles,
                           request=request, read=read)
-            return identity
-        return dependency
-
-    def _notice_plan_guard(*roles: str, read: bool = False):
-        """通知所屬個案計劃的授權依賴（通知列本身不帶計劃別）。"""
-        def dependency(request: Request, notification_id: str,
-                       identity: Identity = Depends(_require_identity)) -> Identity:
-            program_id = workspace.notice_plan(notification_id)
-            if read:
-                # 只讀端點：admin 全權、audit 跨計劃只讀，其餘須在該計劃具備角色。
-                plans = _require_some_plan(identity, *roles, request=request,
-                                           allow_audit=True)
-                if program_id in plans:
-                    return identity
-            _require_plan(identity, program_id, *roles, request=request)
             return identity
         return dependency
 
@@ -1224,7 +1228,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     def case(request: Request, case_id: str,
              identity: Identity = Depends(_case_plan_guard(read=True))):
         detail = workspace.get(case_id)[0]
-        _require_case_access(detail, identity)
+        _require_case_access(detail, identity, request)
         return _blind(detail, identity)
 
     @api.post("/api/demo")
@@ -1274,11 +1278,14 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                                        identity.display_name, metadata, files, options["removed"])
 
     @api.put("/api/cases/{case_id}/scores")
-    def score(case_id: str, data: ScoresInput,
+    def score(case_id: str, data: ScoresInput, request: Request,
               identity: Identity = Depends(_case_plan_guard(*ROLE_SCORES))):
-        # 計劃級授權由依賴完成（授權先於正文驗證）。遠端部署：評審身份必須綁定
-        # 服務端登入帳號，忽略前端自填姓名/ID，同一帳號不得重複提交多份評分。
-        # 本機演示模式保留舊行為以便重現示範。
+        # 計劃級授權由依賴完成（授權先於正文驗證）。指派閘在所有模式一致：
+        # 批量通道同樣要求本案指派（admin 例外），避免非遠端部署以批量覆寫
+        # 繞過評審獨立性；遠端模式仍只接受本人單行 upsert。
+        _require_case_access(workspace.get(case_id)[0], identity, request)
+        # 遠端部署：評審身份必須綁定服務端登入帳號，忽略前端自填姓名/ID，
+        # 同一帳號不得重複提交多份評分。本機演示模式保留舊行為以便重現示範。
         # P1-04：本端點為批量通道（本機演示/管理員更正用）；評審工作流請走下方 POST 身份綁定端點。
         remote = api.state.runtime.remote_access
         if remote and identity.role != "admin":
@@ -1313,7 +1320,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     @api.post("/api/cases/{case_id}/assignments")
     def assign(case_id: str, data: AssignInput,
                identity: Identity = Depends(_case_plan_guard(*ROLE_ASSIGN))):
-        # 指派屬於該個案計劃的經辦職責（評審本身不是計劃成員也不可被指派）。
+        # 指派是該個案計劃的經辦職責；被指派的評審仍須是該計劃成員才讀得到個案
+        # （計劃閘與個案指派閘是兩道獨立的閘，指派本身不會授予計劃訪問權）。
         account = _reviewer_account(data.reviewer_id)
         return workspace.assign(case_id, data.revision, identity.display_name,
                                 account["id"], account["display_name"])
@@ -1357,7 +1365,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     def pack(request: Request, case_id: str,
              identity: Identity = Depends(_case_plan_guard(read=True))):
         detail, app = workspace.get(case_id)
-        _require_case_access(detail, identity)  # P0-03：未指派／已迴避者不可取得評審包
+        _require_case_access(detail, identity, request)  # P0-03：未指派／已迴避者不可取得評審包
         detail = _blind(detail, identity)  # P1-04：評審導出的評審包同樣盲評
         # 計劃定義優先序：簽發時快照（版本鎖定）→ 收件時快照 → 當前配置。
         # 避免同名計劃改版後出現「舊結果配新維度」的歷史包。
@@ -1409,7 +1417,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         """
         # 範圍檢查先於狀態檢查：無計劃讀取權者一律 403。
         _require_plan(identity, workspace.case_program(case_id), request=request, read=True)
-        _require_case_access(workspace.get(case_id)[0], identity)  # P0-03：個案級授權
+        _require_case_access(workspace.get(case_id)[0], identity, request)  # P0-03：個案級授權
         # P1-04：評審角色在簽發前只以本人評分行作確定性評分樣本，避免繞過盲評。
         return workspace.traceability(
             case_id, reviewer_id=identity.account_id if identity.role == "reviewer" else None)
@@ -1418,7 +1426,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     def report(request: Request, case_id: str, identity: Identity = Depends(_require_identity)):
         detail, app = workspace.get(case_id)
         _require_plan(identity, detail["program_id"], request=request, read=True)
-        _require_case_access(detail, identity)  # P0-03：評審不可越權讀取管理報告
+        _require_case_access(detail, identity, request)  # P0-03：評審不可越權讀取管理報告
         if detail["assessment"]["status"] != "approved":
             raise HTTPException(409, "請先簽發通過結果。")
         current = detail["project"]
@@ -1442,7 +1450,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         """
         detail, _app = workspace.get(case_id)
         _require_plan(identity, detail["program_id"], request=request, read=True)
-        _require_case_access(detail, identity)  # P0-03：個案級授權
+        _require_case_access(detail, identity, request)  # P0-03：個案級授權
         intake, deadline = detail["intake"], detail["deadline"]
         payload = {
             "receipt_id": intake["receipt_id"], "app_id": detail["app_id"],
@@ -1516,8 +1524,13 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     @api.get("/api/cases/{case_id}/notice-preview")
     def notice_preview(request: Request, case_id: str,
                        identity: Identity = Depends(_require_identity)):
-        """預覽通知草稿（收件人、主旨、正文）與阻斷原因。"""
-        _require_plan(identity, workspace.case_program(case_id), *ROLE_NOTICE, request=request)
+        """預覽通知草稿（收件人、主旨、正文）與阻斷原因。
+
+        角色受限的只讀端點：經辦／主管（該計劃）與 audit 跨計劃只讀；reviewer／
+        finance 仍不可見（通知含申請人聯絡方式與結果內容）。
+        """
+        _require_plan(identity, workspace.case_program(case_id), *ROLE_NOTICE,
+                      request=request, allow_audit=True)
         return workspace.notice_preview(case_id)
 
     @api.post("/api/cases/{case_id}/notifications", status_code=201)
@@ -1587,10 +1600,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         只讀端點：admin 全權、audit 跨計劃只讀，其餘須在該通知所屬個案計劃具備
         經辦或主管角色（reviewer／finance 不可見通知內容）。
         """
-        plans = _require_some_plan(identity, *ROLE_NOTICE, request=request, allow_audit=True)
-        program_id = workspace.notice_plan(notification_id)
-        if program_id not in plans:
-            _require_plan(identity, program_id, *ROLE_NOTICE, request=request)
+        _require_plan(identity, workspace.notice_plan(notification_id), *ROLE_NOTICE,
+                      request=request, allow_audit=True)
         return workspace.notice_detail(notification_id)
 
     @api.post("/api/notifications/{notification_id}/retry")
@@ -1620,9 +1631,9 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     @api.get("/api/cases/{case_id}/notifications")
     def case_notifications(request: Request, case_id: str,
                            identity: Identity = Depends(_require_identity)):
-        """逐案通知記錄（個案詳情頁的通知分頁）。"""
+        """逐案通知記錄（個案詳情頁的通知分頁）：經辦／主管（該計劃）與 audit 只讀。"""
         program_id = workspace.case_program(case_id)
-        _require_plan(identity, program_id, *ROLE_NOTICE, request=request)
+        _require_plan(identity, program_id, *ROLE_NOTICE, request=request, allow_audit=True)
         return workspace.notices(case_id=case_id, plan_ids=[program_id])
 
     # ---------- Task 6：計劃清單、成員管理與審計端點（規格 §5.2、§6、§8） ----------

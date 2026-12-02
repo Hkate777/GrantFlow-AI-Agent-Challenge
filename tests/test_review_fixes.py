@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app
-from conftest import ROLE_AUTH
+from conftest import ROLE_AUTH, make_admin
 from kkg.models import ReviewScore
 from kkg.program import Program
 from kkg.workspace import Workspace
@@ -105,9 +105,12 @@ def test_min_reviewers_blocks_signoff(tmp_path):
     case = response.json()
     criteria = _criteria(next(iter(app._programs(config_dir).values())))
 
+    # 批量評分通道要求本案指派（admin 例外）；本測試的主題是人數下限與 holds，
+    # 故以 admin 更正通道寫入評分，不引入指派記錄。
+    admin = make_admin(client)
     client.put(f"/api/cases/{case['id']}/scores", json={
         "revision": case["revision"], "scores": _scores_from(criteria, count=1)},
-        headers=ROLE_AUTH["reviewer"])
+        headers=admin)
     holds = client.get(f"/api/cases/{case['id']}").json()["assessment"]["holds"]
     # P1-04：工作流個案未指派評審時，首要狀態為待指派（與人數不足互斥）；簽發同樣被擋。
     assert holds == ["pending_assignment"], holds
@@ -119,7 +122,7 @@ def test_min_reviewers_blocks_signoff(tmp_path):
     # 補足第二位評審後可簽發（乾淨個案毋須複議記錄）。
     client.put(f"/api/cases/{case['id']}/scores", json={
         "revision": case["revision"] + 1, "scores": _scores_from(criteria, count=2)},
-        headers=ROLE_AUTH["reviewer"])
+        headers=admin)
     sign = client.post(f"/api/cases/{case['id']}/decision", json={
         "revision": case["revision"] + 2, "actor": "主管", "reason": "兩位評審一致通過", "outcome": "approved"},
         headers=ROLE_AUTH["approver"])
@@ -147,7 +150,7 @@ def test_pack_export_survives_plan_removal(tmp_path):
     criteria = _criteria(next(iter(app._programs(config_dir).values())))
     client.put(f"/api/cases/{case['id']}/scores", json={
         "revision": case["revision"], "scores": _scores_from(criteria, count=1)},
-        headers=ROLE_AUTH["reviewer"])
+        headers=make_admin(client))
     sign = client.post(f"/api/cases/{case['id']}/decision", json={
         "revision": case["revision"] + 1, "actor": "主管", "reason": "通過", "outcome": "approved"},
         headers=ROLE_AUTH["approver"])
@@ -259,7 +262,7 @@ def test_signed_pack_uses_sign_time_rule_version(tmp_path):
     fresh.put(f"/api/cases/{case['id']}/scores", json={
         "revision": detail["revision"],
         "scores": [{"reviewer": "Reviewer A", "criteria": criteria, "comment": "ok."}]},
-        headers=ROLE_AUTH["reviewer"])
+        headers=make_admin(fresh))
     # 規則改版 → 強制人工覆核後方可簽發
     fresh.post(f"/api/cases/{case['id']}/resolution", json={
         "revision": fresh.get(f"/api/cases/{case['id']}").json()["revision"],

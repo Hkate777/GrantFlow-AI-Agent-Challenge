@@ -235,8 +235,11 @@ def test_local_bulk_score_response_is_blinded(tmp_path):
     criteria = {item["name"]: item["max_score"] for item in
                 next(program["criteria"] for program in client.get("/api/programs").json()
                      if program["program_id"] == case["program_id"])}
+    # 批量通道同樣要求本案指派（admin 例外）：先由經辦指派該評審。
+    _assign(client, case, "reviewer_demo")
+    revision = client.get(f"/api/cases/{case['id']}").json()["revision"]
     put = client.put(f"/api/cases/{case['id']}/scores", json={
-        "revision": case["revision"],
+        "revision": revision,
         "scores": [{"reviewer": "Reviewer A", "criteria": criteria, "comment": "ok."}]},
         headers=ROLE_AUTH["reviewer"])
     assert put.status_code == 200, put.text

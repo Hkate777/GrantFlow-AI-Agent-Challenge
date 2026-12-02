@@ -100,8 +100,13 @@ def test_audit_events_bind_server_identity_not_client_actor(tmp_path):
                 next(program["criteria"] for program in client.get("/api/programs").json()
                      if program["program_id"] == case["program_id"])}
     from conftest import ROLE_AUTH
+    # 批量評分通道要求本案指派（admin 例外）：先由經辦（demo）指派該評審，
+    # 評分事件才會綁定「評審員（演示）」的服務端身份。
+    assigned = client.post(f"/api/cases/{case['id']}/assignments", json={
+        "revision": case["revision"], "reviewer_id": "reviewer_demo"})
+    assert assigned.status_code == 200, assigned.text
     scored = client.put(f"/api/cases/{case['id']}/scores", json={
-        "revision": case["revision"],
+        "revision": assigned.json()["revision"],
         "scores": [{"reviewer": "Reviewer A", "criteria": criteria, "comment": "ok."}],
         "actor": "前端偽造身份",   # P0-06：此值必須被忽略
     }, headers=ROLE_AUTH["reviewer"]).json()

@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app
-from conftest import ROLE_AUTH
+from conftest import ROLE_AUTH, make_admin
 
 
 def _client(path):
@@ -31,7 +31,11 @@ def _files():
 
 
 def _approved_case(client, tmp_path: Path, app_id="TRACK-1"):
-    """提交 → 兩位評審滿分 → 人工簽發通過。回傳 case dict 與 criteria。"""
+    """提交 → 兩位評審滿分 → 人工簽發通過。回傳 case dict 與 criteria。
+
+    批量評分通道要求本案指派（admin 例外）；本檔的主題是台帳寫入校驗，
+    故以 admin 更正通道建立評分，不引入指派記錄。
+    """
     response = client.post("/api/cases", data={"metadata": json.dumps(_metadata(app_id))},
                            files=_files())
     assert response.status_code == 201, response.text
@@ -43,7 +47,7 @@ def _approved_case(client, tmp_path: Path, app_id="TRACK-1"):
     client.put(f"/api/cases/{case['id']}/scores", json={
         "revision": case["revision"],
         "scores": [{"reviewer": f"Reviewer {letter}", "criteria": criteria, "comment": "ok."}
-                   for letter in ("A", "B")]}, headers=ROLE_AUTH["reviewer"])
+                   for letter in ("A", "B")]}, headers=make_admin(client))
     sign = client.post(f"/api/cases/{case['id']}/decision", json={
         "revision": case["revision"] + 1, "actor": "主管", "reason": "覆核通過",
         "outcome": "approved"}, headers=ROLE_AUTH["approver"])

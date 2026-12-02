@@ -5,7 +5,7 @@ from email.message import EmailMessage
 from fastapi.testclient import TestClient
 
 import app
-from conftest import ROLE_AUTH
+from conftest import ROLE_AUTH, make_admin
 
 
 def _client(path):
@@ -35,14 +35,24 @@ def _upload(client, metadata=None, files=None):
                        files=_files() if files is None else files)
 
 
-def _save_scores(client, case):
+def _save_scores(client, case, *, headers=None, revision=None):
     programs = client.get("/api/programs").json()
     criteria = next(program["criteria"] for program in programs if case["program_id"] == program["program_id"])
     # 計劃要求 min_reviewers（預設 2）：兩位評審一致滿分，讓簽發路徑可達。
-    return client.put(f"/api/cases/{case['id']}/scores", json={"revision": case["revision"], "scores": [
-        {"reviewer": f"Reviewer {letter}", "criteria": {item["name"]: item["max_score"] for item in criteria},
-         "comment": "Feasible."} for letter in ("A", "B")],
-    }, headers=ROLE_AUTH["reviewer"])
+    return client.put(f"/api/cases/{case['id']}/scores", json={
+        "revision": case["revision"] if revision is None else revision, "scores": [
+            {"reviewer": f"Reviewer {letter}",
+             "criteria": {item["name"]: item["max_score"] for item in criteria},
+             "comment": "Feasible."} for letter in ("A", "B")],
+    }, headers=ROLE_AUTH["reviewer"] if headers is None else headers)
+
+
+def _assign(client, case, reviewer_id):
+    """經辦指派評審（批量評分通道要求本案指派；admin 例外）。"""
+    response = client.post(f"/api/cases/{case['id']}/assignments", json={
+        "revision": client.get(f"/api/cases/{case['id']}").json()["revision"],
+        "reviewer_id": reviewer_id})
+    assert response.status_code == 200, response.text
 
 
 def test_portal_replay_does_not_duplicate_or_replace_case(tmp_path):
@@ -80,7 +90,10 @@ def test_supplement_invalidates_scores_and_stale_finals_fail(tmp_path):
     with _client(tmp_path / "workspace.db") as client:
         case = _upload(client, files=_files(False)).json()
         assert case["assessment"]["status"] == "needs_materials"
-        scored = _save_scores(client, case).json()
+        # 本測試要看的是「補件後回到待指派」：以 admin 更正通道寫入評分，
+        # 不建立指派記錄，補件清空評分後才會落到 pending_assignment。
+        admin = make_admin(client)
+        scored = _save_scores(client, case, headers=admin).json()
         route = f"/api/cases/{case['id']}"
         early = client.post(route + "/decision", json={"revision": scored["revision"], "actor": "Officer",
                                                      "reason": "Inspected", "outcome": "approved"},
@@ -93,14 +106,19 @@ def test_supplement_invalidates_scores_and_stale_finals_fail(tmp_path):
         assert new_case["scores"] == []
         # P1-04：工作流個案補件後無評分且未指派 → 首要狀態為待指派評審（與待評分互斥）。
         assert new_case["assessment"]["status"] == "pending_assignment"
-        assert _save_scores(client, scored).status_code == 409
+        assert _save_scores(client, scored, headers=admin).status_code == 409
 
 
 def test_manual_approval_and_project_survive_restart(tmp_path):
     database = tmp_path / "workspace.db"
     with _client(database) as client:
         case = _upload(client).json()
-        scored = _save_scores(client, case).json()
+        # 兩位評審先由經辦指派：批量評分通道要求本案指派（admin 例外），
+        # 而本測試要驗的是評審視角的盲評回應與後續簽發/台帳。
+        _assign(client, case, "reviewer_demo")
+        _assign(client, case, "reviewer2_demo")
+        revision = client.get(f"/api/cases/{case['id']}").json()["revision"]
+        scored = _save_scores(client, case, revision=revision).json()
         assert scored["assessment"]["status"] == "awaiting_decision"
         # P0-03：本機演示的批量評分通道回應已走盲評投影（不洩漏他人評分/加權總分），
         # 「未簽發時無正式通知」改由經辦視圖核對。

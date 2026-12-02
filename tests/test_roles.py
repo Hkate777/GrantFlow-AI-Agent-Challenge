@@ -43,6 +43,13 @@ def _latest_revision(client, case_id) -> int:
     return client.get(f"/api/cases/{case_id}").json()["revision"]
 
 
+def _assign(operator, case_id, reviewer_id="reviewer_demo") -> None:
+    """經辦把評審指派到個案：批量評分通道與 POST 一樣要求本案指派（admin 例外）。"""
+    response = operator.post(f"/api/cases/{case_id}/assignments", json={
+        "revision": _latest_revision(operator, case_id), "reviewer_id": reviewer_id})
+    assert response.status_code == 200, response.text
+
+
 def _metadata(app_id):
     return {"app_id": app_id, "program_id": "HK-ACC-2027", "title": "Fixture project",
             "applicant": "Fixture team", "email": "test@example.test", "team": ["Team lead"],
@@ -78,8 +85,9 @@ def test_reviewer_can_score_but_not_sign_or_submit(tmp_path):
     criteria = {item["name"]: item["max_score"] for program in programs
                 if program["program_id"] == case["program_id"]
                 for item in program["criteria"]}
+    _assign(operator, case["id"])
     scored = reviewer.put(f"/api/cases/{case['id']}/scores", json={
-        "revision": case["revision"],
+        "revision": _latest_revision(operator, case["id"]),
         "scores": [{"reviewer": f"Reviewer {letter}", "criteria": criteria, "comment": "ok."}
                    for letter in ("A", "B")]})
     assert scored.status_code == 200            # 評委可評分
@@ -103,8 +111,9 @@ def test_approver_can_sign_but_not_score(tmp_path):
         "scores": [{"reviewer": "Reviewer A", "criteria": criteria, "comment": "ok."}]})
     assert denied.status_code == 403            # 主管不可評分
     reviewer = _client(db, role="reviewer")
+    _assign(operator, case["id"])
     scored = reviewer.put(f"/api/cases/{case['id']}/scores", json={
-        "revision": case["revision"],
+        "revision": _latest_revision(operator, case["id"]),
         "scores": [{"reviewer": f"Reviewer {letter}", "criteria": criteria, "comment": "ok."}
                    for letter in ("A", "B")]})
     assert scored.status_code == 200            # 評委可評分
@@ -124,8 +133,9 @@ def test_finance_can_update_ledger_but_not_sign(tmp_path):
                 if program["program_id"] == case["program_id"]
                 for item in program["criteria"]}
     reviewer = _client(tmp_path / "cases.sqlite3", role="reviewer")
+    _assign(operator, case["id"])
     reviewer.put(f"/api/cases/{case['id']}/scores", json={
-        "revision": case["revision"],
+        "revision": _latest_revision(operator, case["id"]),
         "scores": [{"reviewer": f"Reviewer {letter}", "criteria": criteria, "comment": "ok."}
                    for letter in ("A", "B")]})
     approver.post(f"/api/cases/{case['id']}/decision", json={
