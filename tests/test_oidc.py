@@ -7,7 +7,7 @@
 - 聲明 ``iss``／``aud``／``exp``／``nbf``／``iat``／``nonce`` 逐項校驗，時鐘偏差
   以 60 秒為限，``now`` 可注入，故測試不依賴真實時鐘；
 - 授權碼流程的 discovery、JWKS（1 小時快取、``kid`` 輪換）與 token 交換全部
-  走 ``httpx.MockTransport``，全程不碰真實網路；錯誤訊息不得帶出 token、客戶端
+  走 ``httpx.MockTransport``，全程不碰真實網絡；錯誤訊息不得帶出 token、客戶端
   密鑰或 IdP 回應正文。
 
 測試只用測試內生成的密鑰，不讀取任何真實 IdP 配置，也不驗證特定機構
@@ -125,7 +125,7 @@ def _metadata(**overrides) -> dict:
 
 
 class FakeIdP:
-    """進程內假 IdP：只回答 discovery／JWKS／token，不碰真實網路。"""
+    """進程內假 IdP：只回答 discovery／JWKS／token，不碰真實網絡。"""
 
     def __init__(self, rsa_key):
         self.rsa_key = rsa_key
@@ -225,6 +225,18 @@ def test_config_strips_issuer_trailing_slash_and_keeps_defaults():
     assert config.allow_hs256 is False
 
 
+def test_config_rejects_plaintext_remote_issuer():
+    with pytest.raises(ValueError, match="https"):
+        OIDCConfig(issuer="http://idp.example", client_id=CLIENT_ID,
+                   redirect_uri=REDIRECT_URI)
+
+
+def test_config_allows_loopback_http_issuer():
+    config = OIDCConfig(issuer="http://127.0.0.1:9000", client_id=CLIENT_ID,
+                        redirect_uri=REDIRECT_URI)
+    assert config.issuer == "http://127.0.0.1:9000"
+
+
 def test_pkce_pair_matches_rfc7636_s256():
     verifier, challenge = pkce_pair()
     assert 43 <= len(verifier) <= 128
@@ -291,6 +303,15 @@ def test_iss_mismatch_is_rejected(rsa_key, jwks):
         verify_jwt(token, jwks, issuer=ISSUER, audience=AUDIENCE, now=NOW)
 
 
+def test_issuer_with_trailing_slash_is_accepted(rsa_key, jwks):
+    # Entra v1／ADFS／Auth0／B2C 的 canonical issuer 以「/」結尾；不能因為
+    # 配置端正規化去斜線就永遠驗不過。
+    issuer = ISSUER + "/"
+    token = _sign(_claims(iss=issuer), "RS256", rsa_key)
+    claims = verify_jwt(token, jwks, issuer=issuer, audience=AUDIENCE, now=NOW)
+    assert claims["iss"] == issuer
+
+
 def test_aud_mismatch_is_rejected(rsa_key, jwks):
     token = _sign(_claims(aud="another-client"), "RS256", rsa_key)
     with pytest.raises(OIDCError, match="aud"):
@@ -298,9 +319,29 @@ def test_aud_mismatch_is_rejected(rsa_key, jwks):
 
 
 def test_aud_list_containing_audience_is_accepted(rsa_key, jwks):
-    token = _sign(_claims(aud=["another-client", AUDIENCE]), "RS256", rsa_key)
+    token = _sign(_claims(aud=["another-client", AUDIENCE], azp=AUDIENCE),
+                  "RS256", rsa_key)
     claims = verify_jwt(token, jwks, issuer=ISSUER, audience=AUDIENCE, now=NOW)
     assert AUDIENCE in claims["aud"]
+
+
+def test_multiple_audiences_without_azp_is_rejected(rsa_key, jwks):
+    token = _sign(_claims(aud=["another-client", AUDIENCE]), "RS256", rsa_key)
+    with pytest.raises(OIDCError, match="azp"):
+        verify_jwt(token, jwks, issuer=ISSUER, audience=AUDIENCE, now=NOW)
+
+
+def test_azp_mismatch_is_rejected(rsa_key, jwks):
+    token = _sign(_claims(aud=["another-client", AUDIENCE], azp="another-client"),
+                  "RS256", rsa_key)
+    with pytest.raises(OIDCError, match="azp"):
+        verify_jwt(token, jwks, issuer=ISSUER, audience=AUDIENCE, now=NOW)
+
+
+def test_azp_matches_even_with_single_audience(rsa_key, jwks):
+    token = _sign(_claims(azp=AUDIENCE), "RS256", rsa_key)
+    assert verify_jwt(token, jwks, issuer=ISSUER, audience=AUDIENCE,
+                      now=NOW)["azp"] == AUDIENCE
 
 
 def test_missing_exp_is_rejected(rsa_key, jwks):
@@ -405,6 +446,16 @@ def test_jwks_accepts_bare_key_list(rsa_key):
                       audience=AUDIENCE, now=NOW)["sub"]
 
 
+def test_jwks_ignores_encryption_only_keys(rsa_key):
+    # use=enc 的公鑰只能加密，不能拿來驗簽名；即使 kid 對得上也要拒絕。
+    encryption_key = _jwk_rsa(rsa_key, kid="enc-1")
+    encryption_key["use"] = "enc"
+    token = _sign(_claims(), "RS256", rsa_key, kid="enc-1")
+    with pytest.raises(OIDCError, match="kid"):
+        verify_jwt(token, {"keys": [encryption_key]}, issuer=ISSUER,
+                   audience=AUDIENCE, now=NOW)
+
+
 def test_verify_jwt_rejects_bad_jwks_shape(rsa_key):
     token = _sign(_claims(), "RS256", rsa_key)
     with pytest.raises(OIDCError, match="JWKS"):
@@ -434,6 +485,23 @@ def test_non_json_header_is_rejected(jwks):
     token = f"{_b64(b'not-json')}.{_b64(b'{}')}.{_b64(b'x')}"
     with pytest.raises(OIDCError, match="JSON"):
         verify_jwt(token, jwks, issuer=ISSUER, audience=AUDIENCE, now=NOW)
+
+
+def test_non_ascii_claims_segment_is_rejected(jwks):
+    # 非 ASCII 段落不能讓 signing_input.encode("ascii") 拋 UnicodeEncodeError
+    # （那是 500，不是 401）；必須在解碼階段成為 OIDCError。
+    header = _b64(json.dumps({"alg": "RS256", "kid": "rsa-1"}).encode())
+    token = f"{header}.é.{_b64(b'x')}"
+    with pytest.raises(OIDCError, match="base64url"):
+        verify_jwt(token, jwks, issuer=ISSUER, audience=AUDIENCE, now=NOW)
+
+
+def test_rs256_rejects_small_rsa_modulus():
+    weak = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    token = _sign(_claims(), "RS256", weak, kid="weak-1")
+    with pytest.raises(OIDCError, match="簽名"):
+        verify_jwt(token, {"keys": [_jwk_rsa(weak, kid="weak-1")]}, issuer=ISSUER,
+                   audience=AUDIENCE, now=NOW)
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +592,33 @@ def test_discover_tolerates_issuer_trailing_slash(make_client, idp):
     assert client.discover()["issuer"] == ISSUER + "/"
 
 
+def test_discover_rejects_plaintext_remote_endpoint(make_client, idp):
+    idp.metadata = _metadata(token_endpoint="http://idp.example/token")
+    client = make_client(transport=idp.transport)
+    with pytest.raises(OIDCError, match="https"):
+        client.discover()
+
+
+def test_discover_allows_loopback_http_endpoints(make_client, idp):
+    base = "http://127.0.0.1:9000"
+    idp.metadata = _metadata(issuer=base,
+                             authorization_endpoint=base + "/authorize",
+                             token_endpoint=base + "/token",
+                             jwks_uri=base + "/jwks")
+    client = make_client(transport=idp.transport, config=_config(issuer=base))
+    assert client.discover()["jwks_uri"] == base + "/jwks"
+
+
+def test_verify_id_token_uses_advertised_issuer_with_trailing_slash(make_client, idp,
+                                                                    rsa_key):
+    # 配置的 issuer 去斜線只用於組 URL；iss 比對用 discovery 宣告的原值。
+    idp.metadata = _metadata(issuer=ISSUER + "/")
+    idp.id_token = _sign(_claims(iss=ISSUER + "/"), "RS256", rsa_key)
+    client = make_client(transport=idp.transport)
+    claims = client.verify_id_token(idp.id_token, nonce="nonce-1")
+    assert claims["iss"] == ISSUER + "/"
+
+
 def test_discover_requires_all_endpoints(make_client, idp):
     idp.metadata = _metadata()
     del idp.metadata["jwks_uri"]
@@ -593,7 +688,7 @@ def test_exchange_posts_form_with_basic_auth_and_verifies_nonce(make_client, idp
     assert form["grant_type"] == ["authorization_code"]
     assert form["code"] == ["code-1"]
     assert form["redirect_uri"] == [REDIRECT_URI]
-    assert form["client_id"] == [CLIENT_ID]
+    assert "client_id" not in form  # 有 Basic 時不重複放進表單
     assert form["code_verifier"] == [verifier]
     assert "client_secret" not in form  # 密鑰只走 Basic
     header = request.headers["authorization"]
@@ -602,11 +697,26 @@ def test_exchange_posts_form_with_basic_auth_and_verifies_nonce(make_client, idp
     assert decoded == f"{CLIENT_ID}:{CLIENT_SECRET}"
 
 
+def test_exchange_basic_auth_urlencodes_credentials(make_client, idp):
+    # RFC 6749 §2.3.1：id／secret 先做表單編碼再 Base64；含 +/= 的密鑰不能直接拼接。
+    secret = "p@ss+word/="
+    client = make_client(transport=idp.transport, config=_config(client_secret=secret))
+    verifier, _ = pkce_pair()
+    client.exchange("code-1", verifier, nonce="nonce-1", state="state-1")
+    request = idp.token_requests[0]
+    header = request.headers["authorization"]
+    decoded = base64.b64decode(header.split(" ", 1)[1]).decode("ascii")
+    assert decoded == CLIENT_ID + ":p%40ss%2Bword%2F%3D"
+
+
 def test_exchange_without_secret_sends_no_authorization_header(make_client, idp):
     client = make_client(transport=idp.transport, config=_config(client_secret=""))
     verifier, _ = pkce_pair()
     client.exchange("code-1", verifier, nonce="nonce-1", state="state-1")
-    assert "authorization" not in idp.token_requests[0].headers
+    request = idp.token_requests[0]
+    assert "authorization" not in request.headers
+    form = urllib.parse.parse_qs(request.content.decode("utf-8"))
+    assert form["client_id"] == [CLIENT_ID]  # 公開客戶端只能靠表單識別
 
 
 def test_exchange_rejects_nonce_mismatch(make_client, idp, rsa_key):
@@ -669,6 +779,8 @@ def test_flow_helpers_reject_empty_arguments(make_client, idp):
     with pytest.raises(ValueError):
         client.exchange("code-1", "", nonce="nonce-1", state="state-1")
     with pytest.raises(ValueError):
+        client.exchange("code-1", verifier, nonce="", state="state-1")
+    with pytest.raises(ValueError):
         client.exchange("code-1", verifier, nonce="nonce-1", state="")
 
 
@@ -714,6 +826,20 @@ def test_unknown_kid_refreshes_jwks_once_then_fails(make_client, idp, rsa_key):
     with pytest.raises(OIDCError, match="kid"):
         client.verify_id_token(token, nonce="nonce-1")
     assert idp.jwks_hits == 2  # 快取一次 + 輪換重取一次
+    assert idp.discovery_hits == 1
+
+
+def test_rotated_kid_verifies_after_one_refresh(make_client, idp, rsa_key):
+    # 先快取舊 JWKS，再讓 IdP 以新 kid 簽 token；重取一次後應驗證成功。
+    client = make_client(transport=idp.transport)
+    client.jwks()
+    assert idp.jwks_hits == 1
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp.jwks_document = {"keys": [_jwk_rsa(rsa_key), _jwk_rsa(rotated, kid="rsa-2")]}
+    token = _sign(_claims(), "RS256", rotated, kid="rsa-2")
+    claims = client.verify_id_token(token, nonce="nonce-1")
+    assert claims["sub"] == "user-1"
+    assert idp.jwks_hits == 2
     assert idp.discovery_hits == 1
 
 

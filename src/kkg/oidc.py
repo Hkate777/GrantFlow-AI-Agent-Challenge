@@ -4,7 +4,8 @@
 本模組只做協議與驗簽：身份關聯、Cookie 會話與授權決策分別在 ``auth``／
 ``session``／``access``，這裡不重複實作安全規則。
 
-- :class:`OIDCConfig`：issuer／client_id／redirect_uri 必填，issuer 去尾斜線；
+- :class:`OIDCConfig`：issuer／client_id／redirect_uri 必填；issuer 去尾斜線
+  只用於組 discovery／JWKS URL，``iss`` 比對用 discovery 宣告的原值（可帶斜線）；
 - :func:`pkce_pair`／:func:`new_state`：RFC 7636 S256 與 32 字節隨機 state；
 - :class:`OIDCClient`：discovery（快取）、JWKS（1 小時快取、``kid`` 輪換重取
   一次）、授權 URL、授權碼換 token；
@@ -16,16 +17,20 @@
 正式 OIDC 不應開啟。``alg=none`` 與任何其他算法一律拒絕——信任 header 的 ``alg``
 是最常見的 JWT 驗簽漏洞。
 
-**為何不用 PyJWT**：專案沒有 PyJWT，但已安裝 ``cryptography``（PDF 解析的間接
-依賴）；自行驗簽的風險由「嚴格白名單 + 生成密鑰的負例測試」承擔（規格 §12）。
+**為何不用 PyJWT**：專案沒有 PyJWT，但 ``cryptography`` 已在 requirements 宣告；
+自行驗簽的風險由「嚴格白名單 + 生成密鑰的負例測試」承擔（規格 §12）。
 本模組只證明協議與簽名，不證明特定機構（Entra／Keycloak）的配置。
+
+**TLS 邊界**：issuer 與 discovery 宣告的授權／token／JWKS 端點必須是 ``https``；
+只有 ``localhost``／``127.0.0.0/8``／``::1`` 的 ``http`` 例外（本機 demo 與假 IdP），
+不對任意內網 http 放行。RSA 密鑰要求 ≥ 2048 位。
 
 **憑據邊界**：本模組不寫日誌；例外訊息只帶狀態碼與固定說明，絕不含 token、
 客戶端密鑰或 IdP 回應正文。``state`` 由呼叫方（app 的簽名 Cookie）核對；
 ``exchange`` 只確認它有值，避免「有授權碼但沒有 state」的半套流程。
 
 時鐘可注入（``clock`` 回傳 UTC ``datetime``）；聲明時間以 ``now`` 參數為準，
-預設 60 秒偏差容忍，故測試可完全脫離真實時鐘。
+預設 60 秒偏差容忍，故測試可完全不依賴真實時鐘。
 """
 from __future__ import annotations
 
@@ -33,12 +38,13 @@ import base64
 import binascii
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -59,6 +65,35 @@ class OIDCError(Exception):
     """OIDC 協議、簽名或聲明校驗失敗；訊息不含任何憑據。"""
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    """``localhost``／``127.0.0.0/8``／``::1`` 等本機迴環位址。"""
+    if not host:
+        return False
+    host = host.strip("[]").casefold()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _insecure_url(value: str) -> bool:
+    """URL 不是 https，且不是本機迴環 http 時回傳 True。
+
+    OIDC 的 issuer 與端點都傳遞或接收憑據；正式部署必須 TLS。本機 demo 與
+    假 IdP 使用 ``127.0.0.1``／``localhost`` 的 http 是唯一例外，且只認迴環位址，
+    不接受任意內網 http。
+    """
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return True
+    if parts.scheme == "https" and parts.hostname:
+        return False
+    return not (parts.scheme == "http" and _is_loopback_host(parts.hostname))
+
+
 @dataclass(frozen=True)
 class OIDCConfig:
     """OIDC 客戶端配置。
@@ -67,6 +102,9 @@ class OIDCConfig:
     dataclass 不允許「有預設值的欄位」排在「必填欄位」前，故 ``redirect_uri``
     以空字串作佔位，並在 ``__post_init__`` 視同必填——缺少即 ``ValueError``，
     不會帶著半套配置進入流程。
+
+    ``issuer`` 只為「組 URL」而去尾斜線；``iss`` 聲明的比對用 discovery 宣告的
+    原值（見 :meth:`OIDCClient.verify_id_token`），避免把尾斜線差異誤判成不同機構。
     """
 
     issuer: str
@@ -85,6 +123,9 @@ class OIDCConfig:
         issuer = self.issuer.strip().rstrip("/")
         if not issuer:
             raise ValueError("OIDCConfig.issuer 不可為空。")
+        if _insecure_url(issuer):
+            raise ValueError(
+                "OIDCConfig.issuer 必須使用 https（僅本機迴環允許 http）。")
         object.__setattr__(self, "issuer", issuer)
 
 
@@ -142,6 +183,9 @@ def verify_jwt(token: str, jwks, *, issuer: str, audience: str, nonce: str | Non
     if not signature_segment:
         raise OIDCError("JWT 缺少簽名。")
 
+    # 先解碼 claims 段落：任何非 ASCII／非 base64 字元都在這裡變成 OIDCError，
+    # 不會讓 signing_input 的 ASCII 編碼拋出 UnicodeEncodeError（會洩漏 500）。
+    claims = _decode_object(claims_segment)
     signing_input = f"{header_segment}.{claims_segment}".encode("ascii")
     signature = _b64url_decode(signature_segment)
 
@@ -172,9 +216,9 @@ def verify_jwt(token: str, jwks, *, issuer: str, audience: str, nonce: str | Non
                    for key in candidates):
             raise OIDCError("JWT 簽名驗證失敗。")
 
-    claims = _decode_object(claims_segment)
     _validate_claims(claims, issuer=issuer, audience=audience, nonce=nonce,
                      now=now, leeway=leeway)
+
     return claims
 
 
@@ -215,6 +259,10 @@ class OIDCClient:
             value = document.get(field)
             if not isinstance(value, str) or not value.strip():
                 raise OIDCError("OIDC discovery 文件缺少必要欄位。")
+            if _insecure_url(value):
+                raise OIDCError(
+                    f"OIDC discovery 的 {field} 必須使用 https"
+                    "（僅本機迴環允許 http）。")
         self._metadata = document
         return dict(document)
 
@@ -275,6 +323,8 @@ class OIDCClient:
             raise ValueError("授權碼不可為空。")
         if not isinstance(code_verifier, str) or not code_verifier:
             raise ValueError("code_verifier 不可為空。")
+        if not isinstance(nonce, str) or not nonce:
+            raise ValueError("nonce 不可為空。")
         if not isinstance(state, str) or not state:
             raise ValueError("state 不可為空。")
         metadata = self.discover()
@@ -282,12 +332,17 @@ class OIDCClient:
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": self.config.redirect_uri,
-            "client_id": self.config.client_id,
             "code_verifier": code_verifier,
         }
-        auth = ((self.config.client_id, self.config.client_secret)
-                if self.config.client_secret else None)
-        response = self._request("POST", metadata["token_endpoint"], data=form, auth=auth)
+        headers = None
+        if self.config.client_secret:
+            # 有 secret 時走 HTTP Basic，client_id 不再重複放進表單。
+            headers = {"Authorization": _basic_authorization(
+                self.config.client_id, self.config.client_secret)}
+        else:
+            form["client_id"] = self.config.client_id
+        response = self._request("POST", metadata["token_endpoint"], data=form,
+                                 headers=headers)
         if response.status_code != 200:
             raise OIDCError(f"換取 token 失敗（HTTP {response.status_code}）。")
         payload = _json_object(response, context="token 端點")
@@ -302,7 +357,12 @@ class OIDCClient:
         IdP 輪換簽名密鑰時，新 token 的 ``kid`` 不在快取中；重取一次即可，
         不在簽名或聲明失敗時盲目重取（那會把每個壞 token 變成兩次 HTTP）。
         ``sub`` 必填（規格 §4.1），供上層關聯預配賬號。
+
+        ``iss`` 用 **discovery 宣告的原值**比對（可帶尾斜線），配置端去斜線只用
+        於組 URL；否則 Entra v1／ADFS／Auth0／B2C 這類 canonical issuer 以 ``/``
+        結尾的 IdP 會永遠驗不過，且沒有逃生門。
         """
+        metadata = self.discover()
         header = _header_or_none(token)
         algorithm = header.get("alg") if header is not None else None
         if self.config.allow_hs256 and algorithm == "HS256":
@@ -317,7 +377,7 @@ class OIDCClient:
                     document = self.jwks(force=True)
         claims = verify_jwt(
             token, document,
-            issuer=self.config.issuer,
+            issuer=metadata["issuer"],
             audience=self.config.client_id,
             nonce=nonce,
             now=self._now(),
@@ -359,6 +419,16 @@ def _b64url_decode(segment: str) -> bytes:
         return base64.b64decode(padded, altchars=b"-_", validate=True)
     except (binascii.Error, ValueError) as exc:
         raise OIDCError("JWT 段落不是合法的 base64url。") from exc
+
+
+def _basic_authorization(client_id: str, client_secret: str) -> str:
+    """RFC 6749 §2.3.1 的 Basic 憑據：先做表單編碼，再 Base64。
+
+    ``httpx`` 的 ``auth=(id, secret)`` 直接拼接原字串；當密鑰含 ``+``／``=``／
+    ``/``／非 ASCII 時會與 IdP 解碼結果不一致，故自行編碼。
+    """
+    credential = f"{quote(client_id, safe='')}:{quote(client_secret, safe='')}"
+    return "Basic " + base64.b64encode(credential.encode("ascii")).decode("ascii")
 
 
 def _as_utc(moment: datetime) -> datetime:
@@ -444,6 +514,8 @@ def _verify_asymmetric(signature: bytes, signing_input: bytes, key: dict,
         if algorithm == "RS256":
             public_key = rsa.RSAPublicNumbers(
                 _key_int(key, "e"), _key_int(key, "n")).public_key()
+            if public_key.key_size < 2048:  # 1024 位 RSA 已可被實務破解
+                return False
             public_key.verify(signature, signing_input, padding.PKCS1v15(),
                               hashes.SHA256())
             return True
@@ -486,6 +558,14 @@ def _validate_claims(claims: dict, *, issuer: str, audience: str,
         raise OIDCError("ID Token 的 aud 格式不正確。")
     if audience not in audiences:
         raise OIDCError("ID Token 的 aud 不包含本客戶端。")
+    # 多個 aud 時 azp 必填；只要出現 azp，就必須是本客戶端（OIDC Core 3.1.3.7）。
+    if "azp" in claims:
+        authorized_party = claims.get("azp")
+        if not isinstance(authorized_party, str) or not hmac.compare_digest(
+                authorized_party.encode("utf-8"), audience.encode("utf-8")):
+            raise OIDCError("ID Token 的 azp 與本客戶端不符。")
+    elif len(audiences) > 1:
+        raise OIDCError("ID Token 的 azp 缺失（多個 aud）。")
 
     expires_at = _number_claim(claims, "exp")
     if expires_at <= now_ts - leeway:
