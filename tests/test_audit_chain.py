@@ -13,6 +13,7 @@
 """
 import hashlib
 import json
+import sqlite3
 from datetime import datetime
 
 import pytest
@@ -26,6 +27,25 @@ EVENT_KEYS = {"seq", "at", "actor_id", "actor_name", "action", "subject", "detai
               "request_id", "prev_hash", "hash"}
 # 固定的 UTC ISO 時刻：同一秒內多筆事件也要能區分，證明 seq 參與了哈希。
 AT = "2026-12-02T00:00:00+00:00"
+# 篡改用的替換值（皆為合法格式但不同的 64 位十六進位）。
+FAKE_HASH = "f" * 64
+FAKE_SEAL_HASH = "a" * 64
+FAKE_ROW_HASH = "b" * 64
+
+# 黃金向量：把「規範化編碼」釘死——鍵排序、無多餘空白、seq 為 JSON 整數、
+# UTF-8 不轉義。日後若有人改動欄位集合或把 seq 存成字串，這裡會立刻失敗。
+GOLDEN_ROW = {
+    "seq": 1,
+    "at": AT,
+    "actor_id": "u-1",
+    "actor_name": "Alice",
+    "action": "case_received",
+    "subject": "case-1",
+    "detail": "received budget 120000",
+    "request_id": "req-1",
+    "prev_hash": GENESIS,
+}
+GOLDEN_HASH = "66fd7a846e2edc2fa74db33adb80f3067a50d7b5d053196c4851726408e55fc1"
 
 
 @pytest.fixture
@@ -88,6 +108,20 @@ def test_hash_matches_canonical_json_definition(store):
     assert event_hash(row) == row["hash"]  # 對外重算入口與寫入時一致
 
 
+def test_golden_vector_pins_the_normalized_encoding():
+    assert event_hash(GOLDEN_ROW) == GOLDEN_HASH
+
+
+def test_golden_vector_is_what_append_writes(store):
+    with store.transaction(write=True) as connection:
+        ensure_schema(connection)
+        row = append(connection, actor_id="u-1", actor_name="Alice", action="case_received",
+                     subject="case-1", detail="received budget 120000", request_id="req-1",
+                     at=AT)
+    assert {key: row[key] for key in GOLDEN_ROW} == GOLDEN_ROW
+    assert row["hash"] == GOLDEN_HASH
+
+
 def test_append_generates_utc_timestamp_and_empty_defaults(store):
     with store.transaction(write=True) as connection:
         ensure_schema(connection)
@@ -96,6 +130,43 @@ def test_append_generates_utc_timestamp_and_empty_defaults(store):
     assert row["actor_id"] == ""  # 系統事件沒有賬號時存空字串，不存 NULL
     assert row["at"].endswith("+00:00")
     assert datetime.fromisoformat(row["at"]).tzinfo is not None
+
+
+def test_timestamp_is_normalized_to_utc(store):
+    """同一瞬間的不同寫法入庫後必須是同一個字串（規格：at 為 UTC ISO）。"""
+    with store.transaction(write=True) as connection:
+        ensure_schema(connection)
+        first = append(connection, actor_id="u-1", actor_name="Alice", action="a1",
+                       at="2026-12-02T08:00:00+08:00")
+        second = append(connection, actor_id="u-1", actor_name="Alice", action="a2",
+                        at="2026-12-02T00:00:00Z")
+        third = append(connection, actor_id="u-1", actor_name="Alice", action="a3", at=AT)
+    assert first["at"] == second["at"] == third["at"] == AT
+    assert len({first["hash"], second["hash"], third["hash"]}) == 3  # seq 不同 → hash 仍互異
+
+
+@pytest.mark.parametrize("bad_at", [
+    "2026-12-02T00:00:00",           # 無時區：本地時間混進哈希，跨機器重算會不符
+    "2026-12-02",                    # 只有日期，仍是裸時間
+    "2026-13-02T00:00:00+00:00",     # 月份 13
+    "02/12/2026 00:00",
+    "not-a-time",
+    "",
+])
+def test_append_rejects_malformed_or_naive_timestamp(store, bad_at):
+    with store.transaction(write=True) as connection:
+        ensure_schema(connection)
+        with pytest.raises(ValueError):
+            append(connection, actor_id="u-1", actor_name="Alice", action="a", at=bad_at)
+    assert _verify(store)["count"] == 0  # 拒絕發生在寫入之前
+
+
+def test_seal_rejects_a_naive_timestamp(store):
+    _seed(store, 1)
+    with store.transaction(write=True) as connection:
+        with pytest.raises(ValueError):
+            seal(connection, at="2026-12-02T00:00:00")
+    assert _verify(store)["seals_checked"] == 0  # 沒有蓋出半個章
 
 
 def test_sequence_increments_within_one_second_and_links_hashes(store):
@@ -140,8 +211,8 @@ TAMPER_CASES = {
     "actor_name": "UPDATE audit_events SET actor_name = 'Mallory' WHERE seq = 2",
     "at": "UPDATE audit_events SET at = '2027-01-01T00:00:00+00:00' WHERE seq = 2",
     "subject": "UPDATE audit_events SET subject = 'case-9' WHERE seq = 2",
-    "prev_hash": f"UPDATE audit_events SET prev_hash = '{'f' * 64}' WHERE seq = 2",
-    "hash": f"UPDATE audit_events SET hash = '{'f' * 64}' WHERE seq = 2",
+    "prev_hash": f"UPDATE audit_events SET prev_hash = '{FAKE_HASH}' WHERE seq = 2",
+    "hash": f"UPDATE audit_events SET hash = '{FAKE_HASH}' WHERE seq = 2",
 }
 
 
@@ -152,6 +223,7 @@ def test_verify_detects_field_tamper_at_correct_seq(store, field):
     result = _verify(store)
     assert result["ok"] is False
     assert result["first_bad"] == 2
+    assert result["first_bad"] >= 1  # 消費者只可比較，不可當真假值
     assert result["count"] == 3
     assert result["last_seq"] == 3
 
@@ -170,6 +242,18 @@ def test_verify_detects_deleted_event_as_gap(store):
     result = _verify(store)
     assert result["ok"] is False
     assert result["first_bad"] == 2
+
+
+def test_non_positive_seq_is_reported_as_first_bad_one(store):
+    """first_bad 只回 None 或 ≥ 1；插入 seq 0 這種非法序號時收斂為 1。"""
+    _seed(store, 2)
+    _tamper(store, "INSERT INTO audit_events (seq, at, actor_id, actor_name, action, subject,"
+                   " detail, request_id, prev_hash, hash)"
+                   f" VALUES (0, '{AT}', 'x', 'x', 'x', '', '', '', '{GENESIS}',"
+                   f" '{FAKE_ROW_HASH}')")
+    result = _verify(store)
+    assert result["ok"] is False
+    assert result["first_bad"] == 1
 
 
 # ---------------------------------------------------------------- seal
@@ -230,7 +314,7 @@ def test_seal_after_new_events_creates_second_seal(store):
 
 
 @pytest.mark.parametrize("statement", [
-    f"UPDATE audit_seals SET hash = '{'a' * 64}' WHERE seq = 2",
+    f"UPDATE audit_seals SET hash = '{FAKE_SEAL_HASH}' WHERE seq = 2",
     "UPDATE audit_seals SET count = 1 WHERE seq = 2",
 ])
 def test_tampering_only_the_seal_is_detected(store, statement):
@@ -241,6 +325,18 @@ def test_tampering_only_the_seal_is_detected(store, statement):
     result = _verify(store)
     assert result["ok"] is False
     assert result["first_bad"] == 2
+    assert result["seals_checked"] == 1
+
+
+def test_tampered_genesis_seal_reports_first_bad_one(store):
+    """創世 seal（seq 0，空鏈起點）被改時不能回 first_bad=0。"""
+    with store.transaction(write=True) as connection:
+        ensure_schema(connection)
+        seal(connection)
+    _tamper(store, f"UPDATE audit_seals SET count = 5 WHERE seq = 0")
+    result = _verify(store)
+    assert result["ok"] is False
+    assert result["first_bad"] == 1
     assert result["seals_checked"] == 1
 
 
@@ -341,3 +437,52 @@ def test_append_rejects_empty_action(store):
         ensure_schema(connection)
         with pytest.raises(ValueError):
             append(connection, actor_id="u-1", actor_name="Alice", action="")
+
+
+# ---------------------------------------------------------------- 併發（規格 11）
+
+def test_second_writer_is_locked_out_and_chain_stays_contiguous(store, tmp_path):
+    """兩位寫者：後到者必須明確失敗，不得排隊後寫成亂序。
+
+    第一位持寫事務（``BEGIN IMMEDIATE``）時，另一個連線的追加取不到寫鎖。這裡
+    給它 0.2 秒短逾時（``CaseStore`` 固定 10 秒），讓測試快速確認錯誤類型。
+    先提交一筆事件，令兩邊都看得到表，失敗才會落在寫入而不是建表。
+    """
+    _seed(store, 1)
+    path = tmp_path / "workspace.sqlite"
+    with store.transaction(write=True) as first:
+        append(first, actor_id="u-1", actor_name="Alice", action="action_2", at=AT)
+        second = sqlite3.connect(path, timeout=0.2, isolation_level=None)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                append(second, actor_id="u-2", actor_name="Bob", action="action_3", at=AT)
+        finally:
+            second.close()
+
+    result = _verify(store)
+    assert result["ok"] is True
+    assert result["count"] == 2
+    assert result["last_seq"] == 2  # 失敗的一方沒有留下半條事件
+    with store.transaction() as connection:
+        actions = [row["action"] for row in export_rows(connection)]
+    assert actions == ["action_1", "action_2"]  # seq 連續，無亂序或跳號
+
+
+def test_append_inside_a_read_transaction_fails_loudly(store):
+    """讀事務（deferred ``BEGIN``）內追加：有併發寫者時立即 database is locked。
+
+    SQLite 的延後事務一旦讀過資料就持有共享鎖，升級成寫入鎖而寫鎖已被佔用時
+    會立刻回 ``SQLITE_BUSY``（不等待，避免死鎖）。模組因此「寧可失敗，不要亂序」。
+    """
+    _seed(store, 1)
+    with store.transaction(write=True) as writer:
+        append(writer, actor_id="u-1", actor_name="Alice", action="action_2", at=AT)
+        with store.transaction() as reader:  # 讀事務：deferred BEGIN
+            reader.execute("SELECT seq FROM audit_events").fetchall()  # 先讀，持有共享鎖
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                append(reader, actor_id="u-2", actor_name="Bob", action="action_3", at=AT)
+
+    result = _verify(store)
+    assert result["ok"] is True
+    assert result["count"] == 2
+    assert result["last_seq"] == 2

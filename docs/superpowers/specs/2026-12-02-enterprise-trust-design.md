@@ -103,11 +103,13 @@ audit_events(
 audit_seals(seq INTEGER PRIMARY KEY, hash TEXT NOT NULL, count INTEGER NOT NULL, sealed_at TEXT NOT NULL)
 ```
 
-- `hash = sha256(seq|at|actor_id|action|subject|detail|request_id|prev_hash)`（JSON 規範化、UTF-8）。
-- 追加：在同一寫入事務中 `SELECT MAX(seq), hash`，寫入新行；`prev_hash` 為前一行 hash，首行用 64 個 `0`。
+- `hash = sha256(seq|at|actor_id|actor_name|action|subject|detail|request_id|prev_hash)`（JSON 規範化、UTF-8；整行除 hash 外全部入帳）。
+  `at` 必須帶時區並正規化為 UTC ISO，裸本地時間拒絕入庫（否則跨機器無法重算）。
+- 追加：在同一寫入事務中 `SELECT MAX(seq), hash`，寫入新行；`prev_hash` 為前一行 hash，首行用 64 個 `0`。追加／seal 需呼叫方的寫事務（`BEGIN IMMEDIATE`）；讀事務內追加在併發寫者存在時以 `database is locked` 失敗，不得排隊後亂序。
 - 只追加：不提供 UPDATE/DELETE API；資料庫層可加觸發器阻止改寫。
-- seal：`POST /api/audit/seal`（admin）把當前最後 seq/hash/count 寫入 `audit_seals`；`GET /api/audit/verify` 重算全鏈並核對 seals，回傳 `{ok,count,last_seq,first_bad,seals_checked}`。
-- 導出：`GET /api/audit/export`（admin/audit）輸出 JSONL（每行含全部欄位與 hash），附 `Content-Disposition`。
+- 可證明範圍：中間插入／刪除或改寫任一欄位必被 `verify` 發現；**尾端截斷留下的前綴自身自洽**，只有覆蓋該位置的 seal 能證明，且 seal 本身被刪只能令 `seals_checked` 下降。`sealed_at` 不入哈希。
+- seal：`POST /api/audit/seal`（admin）把當前最後 seq/hash/count 寫入 `audit_seals`；`GET /api/audit/verify` 重算全鏈並核對 seals，回傳 `{ok,count,last_seq,first_bad,seals_checked}`。`first_bad` 只為 `None` 或 ≥ 1 的整數，消費者以 `is None` 判斷。
+- 導出：`GET /api/audit/export`（admin/audit）輸出 JSONL（每行含全部欄位與 hash），附 `Content-Disposition`；`export_rows` 本身不設上限，端點層必須夾 `limit`。
 - 審計事件：認證（成功/拒絕/登出）、授權拒絕、計劃成員變更、個案生命週期、評分/簽發、通知派發、審計 seal/export/verify（verify 本身也記錄）。
 - 個案 `audit` 保留為投影：`workspace._event` 同時寫入個案與鏈；若鏈寫入失敗，業務寫入回滾（同一事務），避免「有業務無審計」。
 
