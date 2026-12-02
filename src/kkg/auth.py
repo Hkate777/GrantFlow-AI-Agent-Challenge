@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .program import PROGRAM_ID
+
 
 SESSION_TTL_HOURS = 12
 # 已驗證 Basic 憑據的短時快取：避免每請求重算 scrypt（約 27 ms/次）。
@@ -39,6 +41,44 @@ _SELECT_MEMBERS = (
 # OIDC 查找可回傳的賬號欄位：刻意不含 salt／password_hash。
 _PUBLIC_ACCOUNT_FIELDS = ("id", "display_name", "role", "disabled", "email",
                           "oidc_subject", "created_at")
+
+# 逐條 execute 建表（與 audit.ensure_schema 一致）：executescript 會先提交呼叫方
+# 的事務，破壞 Task 7「建表＋成員回填＋創世審計同一交易」的遷移契約。
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS accounts (
+        id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        email TEXT,
+        oidc_subject TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS sessions (
+        token TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS plan_members (
+        plan_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        granted_by TEXT,
+        granted_at TEXT,
+        PRIMARY KEY (plan_id, account_id)
+    )""",
+)
+# 唯一性只約束「已綁定」的主體：NULL 與空字串都代表未綁定，可有多個。
+_INDEX_STATEMENTS = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS accounts_oidc_subject_unique"
+    " ON accounts(oidc_subject)"
+    " WHERE oidc_subject IS NOT NULL AND oidc_subject <> ''",
+    "CREATE INDEX IF NOT EXISTS plan_members_account ON plan_members(account_id)",
+)
 
 
 class AuthError(Exception):
@@ -75,10 +115,10 @@ def verify_password(password: str, salt_hex: str, hash_hex: str) -> bool:
 
 
 def normalise_plan_ids(program_ids: Iterable[str]) -> list[str]:
-    """正規化計劃清單：去空白、去重、保序。
+    """正規化計劃清單：去空白、去重、保序，並套用 ``Program.PROGRAM_ID`` 格式。
 
-    遷移與回填的輸入若含空白或非文字，寧可早爆也不要寫入半套成員記錄，
-    因此非清單（含單一字串，會被逐字迭代）與空白編號一律拒絕。
+    遷移與回填的輸入若含空白、非文字或非法編號，寧可早爆也不要寫入半套成員
+    記錄，因此非清單（含單一字串，會被逐字迭代）與空白編號一律拒絕。
     """
     if program_ids is None or isinstance(program_ids, str):
         raise ValueError("program_ids 必須是計劃編號清單。")
@@ -87,6 +127,8 @@ def normalise_plan_ids(program_ids: Iterable[str]) -> list[str]:
         if not isinstance(program_id, str) or not program_id.strip():
             raise ValueError("program_ids 含空白或非文字的計劃編號。")
         value = program_id.strip()
+        if not PROGRAM_ID.fullmatch(value):
+            raise ValueError(f"計劃編號格式無效：{value}。")
         if value not in plans:
             plans.append(value)
     return plans
@@ -113,7 +155,7 @@ class AuthStore:
         self._basic_cache: dict[str, tuple[Identity, float]] = {}
         self._basic_lock = threading.Lock()
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,47 +164,43 @@ class AuthStore:
         return connection
 
     @staticmethod
-    def _ensure_schema(connection: sqlite3.Connection) -> None:
-        connection.executescript("""
-            CREATE TABLE IF NOT EXISTS accounts (
-                id TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL UNIQUE,
-                role TEXT NOT NULL,
-                salt TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                disabled INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                email TEXT,
-                oidc_subject TEXT
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-                token TEXT PRIMARY KEY,
-                account_id TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                revoked INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS plan_members (
-                plan_id TEXT NOT NULL,
-                account_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                granted_by TEXT,
-                granted_at TEXT,
-                PRIMARY KEY (plan_id, account_id)
-            );
-        """)
-        # 舊庫升級：只補欄位、不重建表（重建會丟失口令哈希與會話記錄）。
-        existing = {row["name"] for row in connection.execute("PRAGMA table_info(accounts)")}
-        for column in ("email", "oidc_subject"):
-            if column not in existing:
-                connection.execute(f"ALTER TABLE accounts ADD COLUMN {column} TEXT")
-        # 唯一性只約束「已綁定」的主體：NULL 與空字串都代表未綁定，可有多個。
-        connection.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS accounts_oidc_subject_unique"
-            " ON accounts(oidc_subject)"
-            " WHERE oidc_subject IS NOT NULL AND oidc_subject <> ''")
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS plan_members_account ON plan_members(account_id)")
+    def ensure_schema(connection: sqlite3.Connection) -> None:
+        """冪等建立／升級表結構；只 ``execute``，不提交呼叫方的事務。
+
+        對外公開給 Task 7 的遷移 CLI：規格要求「建表＋成員回填＋創世審計」同處
+        一個交易，因此本函式不得使用 ``executescript``（它會隱式提交），也只在
+        呼叫方尚未開啟交易時才自行 ``BEGIN IMMEDIATE``／``COMMIT``——補欄的
+        「先查後改」需要寫鎖才不會與併發首次啟動互撞。
+        """
+        for statement in _SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        owner = not connection.in_transaction
+        if owner:
+            connection.execute("BEGIN IMMEDIATE")
+        try:
+            # 舊庫升級：只補欄位、不重建表（重建會丟失口令哈希與會話記錄）。
+            # 位置索引（row[1]）而非欄名：呼叫方連線未必設 Row factory（Task 7 的
+            # 個案連線就是 tuple），本函式必須對兩者都成立。
+            existing = {row[1] for row in connection.execute("PRAGMA table_info(accounts)")}
+            for column in ("email", "oidc_subject"):
+                if column in existing:
+                    continue
+                try:
+                    connection.execute(f"ALTER TABLE accounts ADD COLUMN {column} TEXT")
+                except sqlite3.OperationalError as exc:
+                    # 併發首次啟動：另一寫者已補欄（SQLite 的 ALTER 沒有
+                    # IF NOT EXISTS）。重查後繼續，其他錯誤照舊拋出。
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+                    existing.add(column)
+            for statement in _INDEX_STATEMENTS:
+                connection.execute(statement)
+            if owner:
+                connection.execute("COMMIT")
+        except BaseException:
+            if owner and connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
 
     # ---------- 賬戶管理 ----------
 
@@ -173,7 +211,7 @@ class AuthStore:
             raise ValueError("賬號不可留空，口令至少 4 個字元。")
         salt, digest = hash_password(password)
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             connection.execute(
                 "INSERT INTO accounts (id, display_name, role, salt, password_hash, disabled, created_at)"
                 " VALUES (?,?,?,?,?,?,?)",
@@ -185,7 +223,7 @@ class AuthStore:
         """停用/恢復賬戶；停用即撤銷其全部會話（即時生效）。"""
         account_id = username.strip().casefold()
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             cursor = connection.execute(
                 "UPDATE accounts SET disabled=? WHERE id=?", (int(disabled), account_id))
             if disabled:
@@ -198,7 +236,7 @@ class AuthStore:
 
     def list_accounts(self) -> list[dict]:
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             return [dict(row) for row in connection.execute(
                 "SELECT id, display_name, role, disabled, created_at FROM accounts ORDER BY id")]
 
@@ -207,7 +245,7 @@ class AuthStore:
         絶不建立弱口令演示賬號，避免職責分離形同虛設。"""
         created: dict[str, str] = {}
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             (count,) = connection.execute("SELECT COUNT(*) FROM accounts").fetchone()
         if count:
             if demo:
@@ -240,7 +278,7 @@ class AuthStore:
         if not plan_id:
             return []
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             return [dict(row) for row in connection.execute(
                 _SELECT_MEMBERS + " WHERE m.plan_id=? ORDER BY m.account_id", (plan_id,))]
 
@@ -251,7 +289,7 @@ class AuthStore:
         if not plan_id or not account_id:
             return None
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             row = connection.execute(
                 "SELECT role FROM plan_members WHERE plan_id=? AND account_id=?",
                 (plan_id, account_id)).fetchone()
@@ -263,7 +301,7 @@ class AuthStore:
         if not account_id:
             return {}
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             return {row["plan_id"]: row["role"] for row in connection.execute(
                 "SELECT plan_id, role FROM plan_members WHERE account_id=? ORDER BY plan_id",
                 (account_id,))}
@@ -278,12 +316,14 @@ class AuthStore:
         plan_id = plan_id.strip() if isinstance(plan_id, str) else ""
         if not plan_id:
             raise ValueError("計劃編號不可留空。")
+        if not PROGRAM_ID.fullmatch(plan_id):
+            raise ValueError(f"計劃編號格式無效：{plan_id}。")
         if role not in PLAN_ROLES:
             raise ValueError(f"計劃角色無效：{role}（可用：{'/'.join(PLAN_ROLES)}）。")
         account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
         granted_by = (str(granted_by).strip() or None) if granted_by is not None else None
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             account = connection.execute(
                 "SELECT id, disabled FROM accounts WHERE id=?", (account_id,)).fetchone()
             if account is None:
@@ -310,43 +350,56 @@ class AuthStore:
         if not plan_id or not account_id:
             return False
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             cursor = connection.execute(
                 "DELETE FROM plan_members WHERE plan_id=? AND account_id=?",
                 (plan_id, account_id))
         return cursor.rowcount == 1
 
-    def ensure_plan_members(self, program_ids: Iterable[str], *, dry_run: bool = False) -> int:
+    def ensure_plan_members(self, program_ids: Iterable[str], *,
+                            connection: sqlite3.Connection | None = None,
+                            dry_run: bool = False) -> int:
         """遷移回填：把每個非 admin/audit 賬號按全局角色加入每個計劃，冪等。
 
         只補「尚不存在的 (計劃, 賬號)」；已存在的成員角色一律不動——否則重跑遷移
         會把管理員收窄過的角色改回全局角色，等同悄悄擴權。回傳新增行數（dry_run
         時為「若執行會新增的行數」，不寫庫）。
+
+        ``connection`` 由呼叫方提供時沿用它、**不自行 BEGIN／COMMIT**，讓 Task 7
+        能把建表、成員回填與創世審計放進同一交易；未提供時沿用自管交易。
         """
         plans = normalise_plan_ids(program_ids)
         if not plans:
             return 0
-        with self._connect() as connection:
-            self._ensure_schema(connection)
+        if connection is not None:
+            self.ensure_schema(connection)
+            return self._backfill_memberships(connection, plans, dry_run=dry_run)
+        with self._connect() as own:
+            self.ensure_schema(own)
             if dry_run:
-                return len(self._pending_memberships(connection, plans))
-            connection.execute("BEGIN IMMEDIATE")
-            pending: list[tuple[str, str, str]] = []
+                return len(self._pending_memberships(own, plans))
+            own.execute("BEGIN IMMEDIATE")
             try:
-                pending = self._pending_memberships(connection, plans)
-                if pending:
-                    connection.executemany(
-                        "INSERT INTO plan_members"
-                        " (plan_id, account_id, role, granted_by, granted_at)"
-                        " VALUES (?,?,?,?,?)"
-                        " ON CONFLICT(plan_id, account_id) DO NOTHING",
-                        [(plan, account_id, role, "system",
-                          _now().isoformat(timespec="seconds"))
-                         for plan, account_id, role in pending])
-                connection.execute("COMMIT")
+                changed = self._backfill_memberships(own, plans, dry_run=False)
+                own.execute("COMMIT")
             except BaseException:
-                connection.execute("ROLLBACK")
+                if own.in_transaction:
+                    own.execute("ROLLBACK")
                 raise
+        return changed
+
+    def _backfill_memberships(self, connection: sqlite3.Connection, plans: Iterable[str],
+                              *, dry_run: bool) -> int:
+        """在呼叫方連線上補缺失成員；不自行提交，``dry_run`` 只計數。"""
+        pending = self._pending_memberships(connection, plans)
+        if dry_run or not pending:
+            return len(pending)
+        connection.executemany(
+            "INSERT INTO plan_members (plan_id, account_id, role, granted_by, granted_at)"
+            " VALUES (?,?,?,?,?)"
+            " ON CONFLICT(plan_id, account_id) DO NOTHING",
+            [(plan, account_id, role, "system", _now().isoformat(timespec="seconds"))
+             for plan, account_id, role in pending])
         return len(pending)
 
     @staticmethod
@@ -357,9 +410,9 @@ class AuthStore:
         以全局角色為候選角色（規格 §7 的遷移映射）；查詢在呼叫方事務內執行，
         確保「先查後寫」不會與併發寫者錯開。
         """
-        accounts = [(row["id"], row["role"]) for row in connection.execute(
-            "SELECT id, role FROM accounts ORDER BY id") if row["role"] in PLAN_ROLES]
-        existing = {(row["plan_id"], row["account_id"]) for row in connection.execute(
+        accounts = [(row[0], row[1]) for row in connection.execute(
+            "SELECT id, role FROM accounts ORDER BY id") if row[1] in PLAN_ROLES]
+        existing = {(row[0], row[1]) for row in connection.execute(
             "SELECT plan_id, account_id FROM plan_members")}
         return [(plan, account_id, role)
                 for plan in plans
@@ -369,32 +422,42 @@ class AuthStore:
     # ---------- OIDC 綁定 ----------
 
     def set_oidc_binding(self, account_id: str, *, oidc_subject: str | None = None,
-                         email: str | None = None) -> bool:
+                         email: str | None = None, force: bool = False) -> bool:
         """設定 OIDC 主體／電郵綁定；``None`` 表示不改動，空字串表示解除綁定。
 
-        回傳賬號是否存在。主體有部分唯一索引，重複綁定由 ``ValueError`` 明示
-        （而非讓上層看到 ``sqlite3.IntegrityError``）。
+        回傳賬號是否存在。已有非空主體的賬號改綁（含解除）須 ``force=True``：
+        否則一次電郵改派就能把他人 OIDC 登入接到本賬號的成員身份上。主體有部分
+        唯一索引，重複綁定同樣以 ``ValueError`` 明示（而非 ``sqlite3.IntegrityError``）。
         """
         account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
         if not account_id:
             return False
+        if oidc_subject is not None and not isinstance(oidc_subject, str):
+            raise ValueError("OIDC 主體必須是文字。")
+        if email is not None and not isinstance(email, str):
+            raise ValueError("電郵必須是文字。")
+        requested_subject = oidc_subject.strip() if oidc_subject is not None else None
         assignments: list[str] = []
         values: list[str] = []
-        if oidc_subject is not None:
-            if not isinstance(oidc_subject, str):
-                raise ValueError("OIDC 主體必須是文字。")
+        if requested_subject is not None:
             assignments.append("oidc_subject=?")
-            values.append(oidc_subject.strip())
+            values.append(requested_subject)
         if email is not None:
-            if not isinstance(email, str):
-                raise ValueError("電郵必須是文字。")
             assignments.append("email=?")
             values.append(email.strip())
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
+            account = connection.execute(
+                "SELECT oidc_subject FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if account is None:
+                return False
+            current = (account["oidc_subject"] or "").strip()
+            if (requested_subject is not None and current
+                    and requested_subject != current and not force):
+                raise ValueError(
+                    f"賬號 {account_id} 已綁定其他 OIDC 主體，改綁須明確 force。")
             if not assignments:
-                return connection.execute(
-                    "SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone() is not None
+                return True
             try:
                 cursor = connection.execute(
                     f"UPDATE accounts SET {', '.join(assignments)} WHERE id=?",
@@ -405,17 +468,18 @@ class AuthStore:
 
     def find_by_oidc(self, subject: str | None = None,
                      email: str | None = None) -> dict | None:
-        """按主體優先、其次電郵（casefold）查找已啟用賬號；查無或已停用回 None。
+        """按主體優先、其次電郵（casefold）查找已啟用賬號；查無／停用／歧義回 None。
 
         主體是權威綁定：一旦命中（即使已停用）即定案，不改走電郵，避免「停用賬號
-        被另一個同電郵賬號接管」的歧義。電郵匹配不分大小寫（Unicode 亦適用）。
+        被另一個同電郵賬號接管」的歧義。電郵匹配不分大小寫（Unicode 亦適用）；
+        同一電郵命中多個賬號時一律拒絕——猜錯一個就等於把登入接到別人身上。
         """
         subject = subject.strip() if isinstance(subject, str) and subject.strip() else None
         email = email.strip() if isinstance(email, str) and email.strip() else None
         if not subject and not email:
             return None
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             if subject:
                 row = connection.execute(
                     "SELECT * FROM accounts WHERE oidc_subject=?", (subject,)).fetchone()
@@ -423,12 +487,12 @@ class AuthStore:
                     return None if row["disabled"] else _public_account(row)
             if email:
                 wanted = email.casefold()
-                rows = connection.execute(
-                    "SELECT * FROM accounts WHERE email IS NOT NULL AND email <> ''"
-                    " ORDER BY id")
-                for row in rows:
-                    if row["email"].strip().casefold() == wanted:
-                        return None if row["disabled"] else _public_account(row)
+                matches = [row for row in connection.execute(
+                    "SELECT * FROM accounts WHERE email IS NOT NULL AND email <> ''")
+                    if row["email"].strip().casefold() == wanted]
+                if len(matches) != 1:
+                    return None
+                return None if matches[0]["disabled"] else _public_account(matches[0])
         return None
 
     # ---------- 認證 ----------
@@ -445,7 +509,7 @@ class AuthStore:
         if not wanted:
             return None
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             row = connection.execute(
                 "SELECT * FROM accounts WHERE id=?", (wanted,)).fetchone()
         if row is None or row["disabled"]:
@@ -466,7 +530,7 @@ class AuthStore:
         token = secrets.token_urlsafe(32)
         expires = (_now() + timedelta(hours=SESSION_TTL_HOURS)).isoformat(timespec="seconds")
         with self._connect() as connection:
-            self._ensure_schema(connection)
+            self.ensure_schema(connection)
             connection.execute(
                 "INSERT INTO sessions (token, account_id, created_at, expires_at, revoked)"
                 " VALUES (?,?,?,?,0)",
