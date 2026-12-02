@@ -42,24 +42,64 @@ class CaseStore:
             connection.close()
 
     @staticmethod
-    def list(connection: sqlite3.Connection, program_id: str | None = None,
-             limit: int | None = None, offset: int = 0) -> list[dict]:
-        query = "SELECT payload FROM cases"
+    def _scope(program_id: str | None, plan_ids: list[str] | None) -> tuple[str, list]:
+        """組出計劃範圍子句；``plan_ids=[]`` 表示「不可見任何計劃」，以假條件收斂。
+
+        計劃級授權（規格 §5）一律在 SQL 內過濾：呼叫端拿到的就是可見計劃的列，
+        不必在 Python 端再篩一次（也就不會出現「先取全量再過濾」的分頁錯位）。
+        空集合刻意用 ``0``（永不成立）而非省略條件——省略等於放行全部。
+        """
+        clauses: list[str] = []
         params: list = []
         if program_id is not None:
-            query += " WHERE program_id = ?"
+            clauses.append("program_id = ?")
             params.append(program_id)
-        query += " ORDER BY rowid DESC LIMIT ? OFFSET ?"
+        if plan_ids is not None:
+            plans = [plan for plan in plan_ids]
+            if not plans:
+                clauses.append("0")
+            else:
+                clauses.append("program_id IN (" + ",".join("?" * len(plans)) + ")")
+                params.extend(plans)
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    @staticmethod
+    def list(connection: sqlite3.Connection, program_id: str | None = None,
+             limit: int | None = None, offset: int = 0,
+             plan_ids: list[str] | None = None) -> list[dict]:
+        query = "SELECT payload FROM cases"
+        where, params = CaseStore._scope(program_id, plan_ids)
+        query += where + " ORDER BY rowid DESC LIMIT ? OFFSET ?"
         params.extend([-1 if limit is None else limit, offset])
         return [json.loads(row[0]) for row in connection.execute(query, params)]
 
     @staticmethod
-    def count(connection: sqlite3.Connection, program_id: str | None = None) -> int:
-        if program_id is None:
-            row = connection.execute("SELECT COUNT(*) FROM cases").fetchone()
-        else:
-            row = connection.execute("SELECT COUNT(*) FROM cases WHERE program_id = ?", (program_id,)).fetchone()
+    def count(connection: sqlite3.Connection, program_id: str | None = None,
+              plan_ids: list[str] | None = None) -> int:
+        where, params = CaseStore._scope(program_id, plan_ids)
+        row = connection.execute("SELECT COUNT(*) FROM cases" + where, params).fetchone()
         return int(row[0])
+
+    @staticmethod
+    def program_of(connection: sqlite3.Connection, case_id: str) -> str:
+        """個案所屬計劃編號（輕量查詢；授權判定用，不載入整份 payload）。"""
+        row = connection.execute(
+            "SELECT program_id FROM cases WHERE id = ?", (case_id,)).fetchone()
+        if row is None:
+            raise MissingCase("找不到申請個案。")
+        return row[0]
+
+    @staticmethod
+    def ids_for_plans(connection: sqlite3.Connection,
+                      plan_ids: list[str]) -> set[str]:
+        """屬於指定計劃的個案 ID 集合；空集合代表「不可見任何計劃」。"""
+        plans = [plan for plan in plan_ids]
+        if not plans:
+            return set()
+        rows = connection.execute(
+            "SELECT id FROM cases WHERE program_id IN ("
+            + ",".join("?" * len(plans)) + ")", plans)
+        return {row[0] for row in rows}
 
     @staticmethod
     def find(connection: sqlite3.Connection, program_id: str, app_id: str) -> dict | None:
@@ -74,19 +114,35 @@ class CaseStore:
         "AND json_extract(a.value, '$.status') <> 'recused') ORDER BY rowid DESC")
 
     @staticmethod
-    def assigned_ids(connection: sqlite3.Connection, reviewer_id: str) -> list[str]:
+    def assigned_ids(connection: sqlite3.Connection, reviewer_id: str,
+                     plan_ids: list[str] | None = None) -> list[str]:
         """已指派給該評審且未迴避的個案 ID（排序與列表一致：由新到舊）。
 
         以 JSON1 在資料庫內過濾，權限判斷毋須載入整份 payload；升級前的舊個案
         沒有 assignments 鍵時自然不在結果內（等同未指派，不可讀取）。
+
+        ``plan_ids`` 由計劃級授權傳入：評審仍只見到「被指派」且在可見計劃內的
+        個案；空集合代表不可見任何計劃（回空序列，而非放行全部）。
         """
+        if plan_ids is not None and not list(plan_ids):
+            return []
+        query, params = CaseStore.ASSIGNED_IDS, [reviewer_id]
+        if plan_ids is not None:
+            plans = list(plan_ids)
+            query = query.replace(
+                " ORDER BY rowid DESC",
+                " AND program_id IN (" + ",".join("?" * len(plans)) + ") ORDER BY rowid DESC")
+            params.extend(plans)
         try:
-            return [row[0] for row in connection.execute(CaseStore.ASSIGNED_IDS, (reviewer_id,))]
+            return [row[0] for row in connection.execute(query, params)]
         except sqlite3.OperationalError:
             # 極舊的 SQLite 沒有 JSON1（或 payload 非合法 JSON）：退回載入後過濾。
+            plans = None if plan_ids is None else set(plan_ids)
             return [case["id"] for case in CaseStore.list(connection)
-                    if any(item.get("reviewer_id") == reviewer_id and item.get("status") != "recused"
-                           for item in case.get("assignments") or [])]
+                    if (plans is None
+                        or (case.get("application") or {}).get("program") in plans)
+                    and any(item.get("reviewer_id") == reviewer_id and item.get("status") != "recused"
+                            for item in case.get("assignments") or [])]
 
     BRIEF_COLUMNS = ("id", "program_id", "app_id", "title", "applicant", "email", "budget")
 

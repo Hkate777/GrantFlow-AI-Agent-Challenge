@@ -496,7 +496,10 @@ def test_me_reports_bearer_auth_kind(tmp_path):
                     headers={"Authorization": f"Bearer {token}"})
     assert me.status_code == 200
     assert me.json()["auth_kind"] == "bearer"
-    assert me.json()["plan_roles"] == {}
+    # 企業信任階段（Task 6）啟動時會按全局角色回填計劃成員，故既有演示帳號
+    # 在每個已配置計劃都有一個成員角色（不再是空字典）。
+    plan_roles = me.json()["plan_roles"]
+    assert plan_roles == {"HK-ACC-2027": "operator", "HK-CAMPUS-2027": "operator"}
 
 
 def test_disable_revokes_web_session_and_denies_non_admin(tmp_path, idp, oidc):
@@ -662,3 +665,368 @@ def test_audit_failure_revokes_new_session_and_returns_503(tmp_path, idp, oidc,
             "SELECT COUNT(*) FROM web_sessions WHERE revoked=0").fetchone()[0]
     assert active == 0
 
+
+
+# ---------------------------------------------------------------------------
+# Task 6：計劃過濾、按計劃授權、成員管理與審計雙寫
+# ---------------------------------------------------------------------------
+
+PLAN_A = "HK-ACC-2027"
+PLAN_B = "HK-CAMPUS-2027"
+ENTERPRISE_PASSWORD = "pw-1234"
+
+
+def _enterprise(tmp_path):
+    """兩個計劃、五個計劃成員與 admin／audit 各一的企業測試環境。
+
+    帳號都建立於 ``create_app`` 之後，因此**不會**被啟動時的回填自動授予成員，
+    計劃角色必須明示授予——這正是計劃級授權要驗的邊界。
+    """
+    # 矩陣測試會連續踩 403；放寬失敗封鎖門檻，避免測試被限流成 429。
+    runtime = RuntimeConfig(auth_fail_limit=1000)
+    client = _client(tmp_path, runtime=runtime)
+    store = client.app.state.auth
+    for username, display, role, plan, plan_role in (
+            ("op-a", "經辦甲", "operator", PLAN_A, "operator"),
+            ("op-b", "經辦乙", "operator", PLAN_B, "operator"),
+            ("rev-a", "評審甲", "reviewer", PLAN_A, "reviewer"),
+            ("appr-a", "主管甲", "approver", PLAN_A, "approver"),
+            ("fin-a", "財務甲", "finance", PLAN_A, "finance")):
+        store.create_account(username, display, ENTERPRISE_PASSWORD, role=role)
+        store.grant_plan_member(plan, username, plan_role, granted_by="admin")
+    store.create_account("auditor", "審計員", ENTERPRISE_PASSWORD, role="audit")
+    store.create_account("ent-admin", "企業管理員", ENTERPRISE_PASSWORD, role="admin")
+    return client
+
+
+def _as(user: str) -> dict:
+    return _basic(user, ENTERPRISE_PASSWORD)
+
+
+def _metadata(app_id: str, program_id: str = PLAN_A) -> dict:
+    return {"app_id": app_id, "program_id": program_id, "title": f"Fixture {app_id}",
+            "applicant": f"Team {app_id}",
+            "email": f"{app_id.casefold()}@example.test", "team": ["Lead"],
+            "fields": {"org_type": "university", "contact": "Lead",
+                       "email": f"{app_id.casefold()}@example.test",
+                       "budget": 120000, "duration_m": 6}}
+
+
+def _files():
+    return [("files", ("proposal.txt", b"requested_budget: 120000 HKD", "text/plain")),
+            ("files", ("budget.csv", b"item,amount\nMaterials,120000\n", "text/csv")),
+            ("files", ("cv.txt", b"Lead biography.", "text/plain"))]
+
+
+def _submit(client, *, user: str = "op-a", app_id: str, program_id: str = PLAN_A,
+            request_id: str = "") -> dict:
+    headers = _as(user)
+    if request_id:
+        headers = {**headers, "X-Request-ID": request_id}
+    response = client.post("/api/cases",
+                           data={"metadata": json.dumps(_metadata(app_id, program_id))},
+                           files=_files(), headers=headers)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _amend(client, case: dict, *, user: str = "op-a", app_id: str | None = None,
+           program_id: str = PLAN_A):
+    return client.put(f"/api/cases/{case['id']}/materials",
+                      data={"metadata": json.dumps(
+                                _metadata(app_id or case["app_id"], program_id)),
+                            "revision": str(case["revision"])},
+                      files=_files(), headers=_as(user))
+
+
+def test_programs_and_cases_are_filtered_by_plan_membership(tmp_path):
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="ENT-1")
+    case_b = _submit(client, user="op-b", app_id="ENT-2", program_id=PLAN_B)
+
+    assert [row["program_id"] for row in
+            client.get("/api/programs", headers=_as("op-a")).json()] == [PLAN_A]
+    assert [row["program_id"] for row in
+            client.get("/api/programs", headers=_as("op-b")).json()] == [PLAN_B]
+    assert {row["program_id"] for row in
+            client.get("/api/programs", headers=_as("ent-admin")).json()} == {PLAN_A, PLAN_B}
+    assert {row["program_id"] for row in
+            client.get("/api/programs", headers=_as("auditor")).json()} == {PLAN_A, PLAN_B}
+
+    assert [row["id"] for row in
+            client.get("/api/cases", headers=_as("op-a")).json()] == [case_a["id"]]
+    page = client.get("/api/cases", params={"limit": 10}, headers=_as("op-b")).json()
+    assert [row["id"] for row in page["items"]] == [case_b["id"]] and page["total"] == 1
+    # admin／audit 不受計劃過濾（已移除計劃的歷史個案仍可查閱）。
+    assert len(client.get("/api/cases", headers=_as("ent-admin")).json()) == 2
+
+
+def test_cross_plan_reads_are_forbidden_and_audited(tmp_path):
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="READ-1")
+    case_b = _submit(client, user="op-b", app_id="READ-2", program_id=PLAN_B)
+
+    assert client.get(f"/api/cases/{case_a['id']}", headers=_as("op-a")).status_code == 200
+    for suffix in ("", "/pack", "/traceability", "/report", "/receipt"):
+        denied = client.get(f"/api/cases/{case_b['id']}{suffix}", headers=_as("op-a"))
+        assert denied.status_code == 403, (suffix, denied.text)
+
+    events = [event for event in _audit_events(tmp_path / "cases.sqlite3")
+              if event["action"] == "access_denied"]
+    assert len(events) == 5
+    assert all(event["subject"] == PLAN_B for event in events)
+    assert all("plan=HK-CAMPUS-2027" in event["detail"] for event in events)
+    assert all("method=GET" in event["detail"] for event in events)
+    assert all(event["actor_id"] == "op-a" for event in events)
+    # 越權審計只記帳號／計劃／路徑／方法，不含申請內容。
+    assert all("Fixture" not in event["detail"] for event in events)
+
+
+def test_cross_plan_writes_are_forbidden_for_every_role(tmp_path):
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="WRITE-A")
+    case_b = _submit(client, user="op-b", app_id="WRITE-B", program_id=PLAN_B)
+    case_id, revision = case_b["id"], case_b["revision"]
+
+    denials = (
+        ("op-a", "put", f"/api/cases/{case_id}/materials", None),
+        ("op-a", "post", f"/api/cases/{case_id}/resolution",
+         {"revision": revision, "actor": "x", "reason": "y"}),
+        ("op-a", "post", f"/api/cases/{case_id}/assignments",
+         {"revision": revision, "reviewer_id": "rev-a"}),
+        ("appr-a", "post", f"/api/cases/{case_id}/decision",
+         {"revision": revision, "actor": "x", "reason": "y", "outcome": "approved"}),
+        ("fin-a", "put", f"/api/cases/{case_id}/project",
+         {"revision": revision, "actor": "x", "milestones": [],
+          "periodic_reports": [], "disbursements": []}),
+        ("rev-a", "post", f"/api/cases/{case_id}/scores",
+         {"revision": revision, "criteria": {}}),
+        ("op-a", "post", f"/api/cases/{case_id}/notifications", None),
+    )
+    for user, method, path, payload in denials:
+        response = client.request(method, path, json=payload, headers=_as(user))
+        assert response.status_code == 403, (user, method, path, response.text)
+
+    # 反向控制：同一個請求換成該計劃的成員，授權通過並實際寫入（200）。
+    allowed = client.post(f"/api/cases/{case_id}/resolution",
+                          json={"revision": revision, "actor": "x", "reason": "y"},
+                          headers=_as("op-b"))
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["resolution"]["actor"] == "經辦乙"
+    # 同一組帳號對自己計劃的個案仍可讀（拒絕是跨計劃，不是全面封鎖）。
+    assert client.get(f"/api/cases/{case_a['id']}",
+                      headers=_as("op-a")).status_code == 200
+
+    denied_actions = [event for event in _audit_events(tmp_path / "cases.sqlite3")
+                      if event["action"] == "access_denied"]
+    assert len(denied_actions) >= len(denials)
+    assert any(event["subject"] == PLAN_B for event in denied_actions)
+
+
+def test_admin_and_auditor_plan_boundaries(tmp_path):
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="BOUND-1")
+    case_b = _submit(client, user="op-b", app_id="BOUND-2", program_id=PLAN_B)
+
+    assert client.get(f"/api/cases/{case_b['id']}",
+                      headers=_as("ent-admin")).status_code == 200
+    assert client.get(f"/api/cases/{case_b['id']}",
+                      headers=_as("auditor")).status_code == 200
+    assert client.post("/api/audit/seal", headers=_as("ent-admin")).status_code == 200
+    assert client.get("/api/audit/verify", headers=_as("auditor")).status_code == 200
+    assert client.get("/api/audit/export", headers=_as("auditor")).status_code == 200
+
+    # audit 是跨計劃只讀：寫入、成員管理與封存一律拒絕。
+    assert client.post("/api/audit/seal", headers=_as("auditor")).status_code == 403
+    assert client.post(f"/api/cases/{case_a['id']}/decision", json={
+        "revision": case_a["revision"], "actor": "x", "reason": "y",
+        "outcome": "approved"}, headers=_as("auditor")).status_code == 403
+    assert client.post(f"/api/plans/{PLAN_A}/members",
+                       json={"account_id": "op-b", "role": "operator"},
+                       headers=_as("auditor")).status_code == 403
+    # 非 admin／audit 不可查閱審計記錄。
+    assert client.get("/api/audit/verify", headers=_as("op-a")).status_code == 403
+    assert client.get("/api/audit/export", headers=_as("op-a")).status_code == 403
+    assert "access_denied" in _actions(tmp_path / "cases.sqlite3")
+
+
+def test_reviewer_needs_assignment_and_plan_membership(tmp_path):
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="REV-1")
+    case_b = _submit(client, user="op-b", app_id="REV-2", program_id=PLAN_B)
+
+    assert client.get(f"/api/cases/{case_a['id']}",
+                      headers=_as("rev-a")).status_code == 403
+    assert client.get("/api/cases", headers=_as("rev-a")).json() == []
+
+    detail = client.get(f"/api/cases/{case_a['id']}", headers=_as("op-a")).json()
+    assigned = client.post(f"/api/cases/{case_a['id']}/assignments",
+                           json={"revision": detail["revision"], "reviewer_id": "rev-a"},
+                           headers=_as("op-a"))
+    assert assigned.status_code == 200, assigned.text
+    assert client.get(f"/api/cases/{case_a['id']}",
+                      headers=_as("rev-a")).status_code == 200
+    assert [row["id"] for row in
+            client.get("/api/cases", headers=_as("rev-a")).json()] == [case_a["id"]]
+
+    # 指派不能繞過計劃成員：rev-a 不是 B 的成員，被指派後仍不可讀。
+    detail_b = client.get(f"/api/cases/{case_b['id']}", headers=_as("op-b")).json()
+    assert client.post(f"/api/cases/{case_b['id']}/assignments",
+                       json={"revision": detail_b["revision"], "reviewer_id": "rev-a"},
+                       headers=_as("op-b")).status_code == 200
+    assert client.get(f"/api/cases/{case_b['id']}",
+                      headers=_as("rev-a")).status_code == 403
+
+
+def test_plan_member_api_grants_and_revokes(tmp_path):
+    client = _enterprise(tmp_path)
+    case_a = _submit(client, user="op-a", app_id="MEMBER-1")
+    database = tmp_path / "cases.sqlite3"
+
+    visible = client.get("/api/plans", headers=_as("op-a")).json()
+    assert [row["program_id"] for row in visible] == [PLAN_A]
+    assert visible[0]["name"]
+
+    members = client.get(f"/api/plans/{PLAN_A}/members", headers=_as("ent-admin"))
+    assert members.status_code == 200
+    # 啟動回填也把既有演示賬號加入（本機模式），故只斷言本測試的成員都在。
+    assert {"op-a", "rev-a", "appr-a", "fin-a"} <= {
+        row["account_id"] for row in members.json()["members"]}
+    assert client.get(f"/api/plans/{PLAN_A}/members",
+                      headers=_as("op-a")).status_code == 403
+    assert client.get("/api/plans/NOPE-9999/members",
+                      headers=_as("ent-admin")).status_code == 404
+
+    granted = client.post(f"/api/plans/{PLAN_A}/members",
+                          json={"account_id": "op-b", "role": "operator"},
+                          headers=_as("ent-admin"))
+    assert granted.status_code == 201, granted.text
+    assert granted.json()["member"]["role"] == "operator"
+    assert client.get(f"/api/cases/{case_a['id']}",
+                      headers=_as("op-b")).status_code == 200
+
+    revoked = client.delete(f"/api/plans/{PLAN_A}/members/op-b", headers=_as("ent-admin"))
+    assert revoked.status_code == 200 and revoked.json()["revoked"] is True
+    assert client.get(f"/api/cases/{case_a['id']}",
+                      headers=_as("op-b")).status_code == 403
+
+    assert client.post(f"/api/plans/{PLAN_A}/members",
+                       json={"account_id": "op-b", "role": "admin"},
+                       headers=_as("ent-admin")).status_code == 422
+    assert client.delete(f"/api/plans/{PLAN_A}/members/ghost",
+                         headers=_as("ent-admin")).status_code == 404
+
+    events = _audit_events(database)
+    granted_events = [event for event in events if event["action"] == "plan_member_granted"]
+    assert granted_events and granted_events[-1]["subject"] == PLAN_A
+    assert "op-b" in granted_events[-1]["detail"]
+    assert [event for event in events if event["action"] == "plan_member_revoked"]
+
+
+def test_audit_verify_detects_tampering_and_seal_proves_prefix(tmp_path):
+    client = _enterprise(tmp_path)
+    _submit(client, user="op-a", app_id="AUDIT-1")
+    database = tmp_path / "cases.sqlite3"
+
+    first = client.get("/api/audit/verify", headers=_as("ent-admin")).json()
+    assert first["ok"] is True and first["first_bad"] is None and first["count"] >= 1
+
+    sealed = client.post("/api/audit/seal", headers=_as("ent-admin"))
+    assert sealed.status_code == 200, sealed.text
+    assert sealed.json()["count"] == sealed.json()["seq"] >= 1
+
+    checked = client.get("/api/audit/verify", headers=_as("ent-admin")).json()
+    assert checked["ok"] is True and checked["seals_checked"] == 1
+
+    # 改寫任一欄位必被發現：整行（含 seq 與前序哈希）都參與哈希。
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE audit_events SET detail='tampered' WHERE seq=1")
+    tampered = client.get("/api/audit/verify", headers=_as("ent-admin")).json()
+    assert tampered["ok"] is False and tampered["first_bad"] == 1
+
+    actions = _actions(database)
+    assert "audit_verified" in actions and "audit_sealed" in actions
+
+
+def test_audit_export_is_jsonl_and_bounded(tmp_path):
+    client = _enterprise(tmp_path)
+    _submit(client, user="op-a", app_id="EXPORT-1")
+    client.post("/api/audit/seal", headers=_as("ent-admin"))
+
+    page = client.get("/api/audit/export", params={"limit": 2}, headers=_as("auditor"))
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("application/x-ndjson")
+    assert "attachment" in page.headers["content-disposition"]
+    lines = [json.loads(line) for line in page.text.splitlines() if line]
+    assert len(lines) == 2
+    assert {"seq", "at", "actor_id", "action", "subject", "detail",
+            "request_id", "prev_hash", "hash"} <= set(lines[0])
+    assert lines[0]["seq"] < lines[1]["seq"]
+
+    after = int(lines[-1]["seq"])
+    tail = [json.loads(line) for line in
+            client.get("/api/audit/export", params={"after_seq": after},
+                       headers=_as("auditor")).text.splitlines() if line]
+    assert all(row["seq"] > after for row in tail)
+
+    capped = client.get("/api/audit/export", params={"limit": 999_999},
+                        headers=_as("auditor"))
+    assert capped.status_code == 200
+    assert len(capped.text.splitlines()) <= 10_000
+    assert "audit_exported" in _actions(tmp_path / "cases.sqlite3")
+
+
+def test_case_writes_dual_write_into_audit_chain(tmp_path):
+    client = _enterprise(tmp_path)
+    case = _submit(client, user="op-a", app_id="DUAL-1", request_id="req-dual-1")
+    amended = _amend(client, case)
+    assert amended.status_code == 200, amended.text
+
+    database = tmp_path / "cases.sqlite3"
+    events = _audit_events(database)
+    received = [event for event in events if event["action"] == "received"]
+    assert received and received[-1]["subject"] == case["id"]
+    assert received[-1]["actor_id"] == "op-a"
+    assert received[-1]["request_id"] == "req-dual-1"
+    updated = [event for event in events if event["action"] == "materials_updated"]
+    assert updated and updated[-1]["subject"] == case["id"]
+    assert updated[-1]["actor_name"] == "經辦甲"
+
+    # 個案投影與權威記錄並存：兩者記錄同一批事件，鏈仍然自洽。
+    detail = client.get(f"/api/cases/{case['id']}", headers=_as("op-a")).json()
+    assert [row["action"] for row in detail["audit"]][:2] == [
+        "received", "materials_updated"]
+    assert client.get("/api/audit/verify", headers=_as("ent-admin")).json()["ok"] is True
+
+
+def test_audit_failure_rolls_back_case_write_and_returns_503(tmp_path, monkeypatch):
+    client = _enterprise(tmp_path)
+    case = _submit(client, user="op-a", app_id="ROLLBACK-1")
+    database = tmp_path / "cases.sqlite3"
+    before = len(_audit_events(database))
+
+    def broken(*_args, **_kwargs):
+        raise sqlite3.OperationalError("audit unavailable")
+
+    monkeypatch.setattr(app.audit_std, "append", broken)
+    failed = _amend(client, case)
+    assert failed.status_code == 503, failed.text
+    assert "審計" in failed.json()["detail"] or "audit" in failed.json()["detail"].casefold()
+    monkeypatch.undo()
+
+    unchanged = client.get(f"/api/cases/{case['id']}", headers=_as("op-a")).json()
+    assert unchanged["revision"] == case["revision"]
+    assert [row["action"] for row in unchanged["audit"]] == ["received"]
+    assert len(_audit_events(database)) == before
+
+    # 新建個案同樣回滾：收件與審計同生共死，不留「有業務無審計」的個案。
+    monkeypatch.setattr(app.audit_std, "append", broken)
+    rejected = client.post("/api/cases",
+                           data={"metadata": json.dumps(_metadata("ROLLBACK-2"))},
+                           files=_files(), headers=_as("op-a"))
+    assert rejected.status_code == 503, rejected.text
+    monkeypatch.undo()
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM cases").fetchone()[0] == 1
+    assert [row["id"] for row in
+            client.get("/api/cases", headers=_as("op-a")).json()] == [case["id"]]

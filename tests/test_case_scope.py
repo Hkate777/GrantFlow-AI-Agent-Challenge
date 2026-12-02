@@ -158,6 +158,9 @@ def test_remote_reviewer_cannot_bulk_overwrite_scores(tmp_path, monkeypatch):
                         client=("198.51.100.7", 41000))
     client.headers.update(_headers("admin", "admin-pass-123"))
     client.app.state.auth.create_account("rev1", "評審一", "rev-pass-1", role="reviewer")
+    # 企業信任階段（Task 6）：計劃級授權以 plan_members 為準，啟動後新建的賬號
+    # 須先被授予計劃成員角色，才能對該計劃的個案動作。
+    client.app.state.auth.grant_plan_member("HK-ACC-2027", "rev1", "reviewer", "admin")
 
     case = _submit(client, "REMOTE-1", "remote@example.test")
     criteria = {item["name"]: item["max_score"] for item in

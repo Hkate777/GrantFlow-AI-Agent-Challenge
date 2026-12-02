@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
+from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from . import delivery
+from . import audit, delivery
 from .check import check_completeness
 from .extract import cross_verify, extract_fields
 from .llm import MockLLM
@@ -28,6 +30,24 @@ from .timezone import local_date
 from .track import Disbursement, PeriodicReport, project_status
 
 
+class AuditWriteFailed(RuntimeError):
+    """審計鏈寫入失敗：業務交易必須回滾，端點回 503（規格 §10）。"""
+
+
+# 審計雙寫的請求上下文：``app`` 每個請求設定一次，寫入路徑由此取得操作者與請求編號，
+# 不必把兩者逐層傳進 ``_event``。``ContextVar`` 在 asyncio 任務與 threadpool 副本內
+# 各自獨立，故並發請求不會互相污染；未設定時退回「system」與空請求編號
+# （CLI、demo 種子與背景 worker 皆走此預設）。
+ACTOR_ID: ContextVar[str] = ContextVar("grantflow_actor_id", default="system")
+REQUEST_ID: ContextVar[str] = ContextVar("grantflow_request_id", default="")
+
+
+def set_audit_context(actor_id: str, request_id: str = "") -> None:
+    """設定當前請求的審計身份（由 ``app`` 的認證依賴呼叫）。"""
+    ACTOR_ID.set(actor_id or "system")
+    REQUEST_ID.set(request_id or "")
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -40,8 +60,29 @@ def _application(record: dict) -> Application:
     return Application(**{**data, "docs": documents})
 
 
-def _event(case: dict, action: str, actor: str, detail: str) -> None:
+def _event(case: dict, action: str, actor: str, detail: str,
+           connection: sqlite3.Connection | None = None, *,
+           actor_id: str | None = None) -> None:
+    """記錄個案事件（投影），並在提供 ``connection`` 時同步寫入審計哈希鏈。
+
+    規格 §6：個案 ``audit`` 只是展示投影，權威記錄是 ``audit_events``。因此呼叫端
+    一律傳入**當前的業務交易連線**，兩者同生共死——避免「有業務無審計」。鏈寫入
+    失敗時轉成 ``AuditWriteFailed``（端點 503），例外一離開
+    ``CaseStore.transaction`` 就會回滾整個業務寫入。
+
+    ``actor_id`` 供背景 worker 明確標示「非互動」操作者；互動請求則取
+    ``ACTOR_ID`` 上下文（服務端登入身份，不是前端自填的 actor）。
+    """
     case["audit"].append({"ts": _now(), "action": action, "actor": actor, "detail": detail})
+    if connection is None:
+        return
+    try:
+        audit.append(connection, actor_id=ACTOR_ID.get() if actor_id is None else actor_id,
+                     actor_name=actor, action=action, subject=case["id"],
+                     detail=detail, request_id=REQUEST_ID.get())
+    except (sqlite3.Error, ValueError) as exc:
+        # 只保留例外類型：SQL 訊息可能含表名或參數，不進日誌／回應。
+        raise AuditWriteFailed(f"審計記錄失敗（{type(exc).__name__}），操作已取消。") from exc
 
 
 def _actor(value: str) -> str:
@@ -166,7 +207,7 @@ class Workspace:
 
     def _new_case(self, app: Application, channel: str, digest: str,
                   scores: list[ReviewScore] | None = None, *, actor: str | None = None,
-                  message_id: str = "") -> dict:
+                  message_id: str = "", connection=None) -> dict:
         program = self.program(app.program)
         received_at = _now()
         # 回執編號的日期段用「計劃時區的當地日期」，與截止判定同一口徑；
@@ -191,8 +232,10 @@ class Workspace:
             "project": {"milestones": [], "periodic_reports": [], "disbursements": []}, "audit": [],
         }
         # 收件事件綁定服務端提交者身份（P0-06）；本機/歷史路徑無身份時記「系統」。
+        # 呼叫端傳入寫入連線時，同一筆事件同步進入審計鏈（規格 §6 雙寫）。
         _event(case, "received", actor or "系統",
-               f"{app.app_id} · {channel} · {app.program}@{program.rule_version}")
+               f"{app.app_id} · {channel} · {app.program}@{program.rule_version}",
+               connection=connection)
         return case
 
     def _batch_findings(self, connection, program_ids: set[str] | None = None
@@ -296,12 +339,14 @@ class Workspace:
         }
 
     def list(self, *, limit: int | None = None, offset: int = 0,
-             reviewer_id: str | None = None) -> dict:
+             reviewer_id: str | None = None, plan_ids: list[str] | None = None) -> dict:
         """個案列表。默認全量（舊行為）；傳 limit/offset 時分頁並回傳總數。
 
         P0-03：傳 reviewer_id 時只回傳本人被指派且未迴避的個案，total 同步為
         過濾後數量（前端分頁不會出現空頁錯位）。
         P0-10：批次發現按計劃全集計算，任一頁、詳情與評審包對同一案一致。
+        規格 §5.2：``plan_ids`` 為計劃級授權的可見計劃集合，過濾在 SQL 內完成；
+        傳空序列代表不可見任何計劃（回空結果，不是放行全部）。
         """
         if limit is not None and limit < 0:
             raise ValueError("limit 不可為負數。")
@@ -309,10 +354,11 @@ class Workspace:
             raise ValueError("offset 不可為負數。")
         with self.store.transaction() as connection:
             if reviewer_id is None:
-                records = self.store.list(connection, limit=limit, offset=offset)
-                total = self.store.count(connection)
+                records = self.store.list(connection, limit=limit, offset=offset,
+                                          plan_ids=plan_ids)
+                total = self.store.count(connection, plan_ids=plan_ids)
             else:
-                ids = self.store.assigned_ids(connection, reviewer_id)
+                ids = self.store.assigned_ids(connection, reviewer_id, plan_ids=plan_ids)
                 total = len(ids)
                 window = ids[offset:] if limit is None else ids[offset:offset + limit]
                 records = [self.store.get(connection, case_id) for case_id in window]
@@ -475,29 +521,49 @@ class Workspace:
                 idempotency_key=draft.idempotency_key, created_by=actor)
             if created:
                 _event(case, "notice_queued", actor,
-                       f"通知已排入派發佇列（{notification['id']}）。{_gate_note(gate_hits)}")
+                       f"通知已排入派發佇列（{notification['id']}）。{_gate_note(gate_hits)}",
+                       connection=connection)
                 self.store.update(connection, case)
             elif notification["state"] == "cancelled" and delivery.requeue_notification(
                     connection, notification["id"], _now()):
                 notification = delivery.get_notification(connection, notification["id"])
                 created = True
                 _event(case, "notice_queued", actor,
-                       f"已取消的通知重新排入佇列（{notification['id']}）。")
+                       f"已取消的通知重新排入佇列（{notification['id']}）。",
+                       connection=connection)
                 self.store.update(connection, case)
         return {"created": created, "notification": notification}
 
-    def notices(self, *, states=None, case_id=None, limit=None, offset=0) -> dict:
-        """通知清單：states 為 None 不篩選，空序列表示不合乎任何狀態（與 delivery 同語意）。"""
-        with self.store.transaction() as connection:
-            items = delivery.list_notifications(connection, states=states, case_id=case_id,
-                                                limit=limit, offset=offset)
-            total = delivery.count_notifications(connection, states=states, case_id=case_id)
-        return {"items": items, "total": total, "limit": limit, "offset": offset}
+    def notices(self, *, states=None, case_id=None, limit=None, offset=0,
+                plan_ids: list[str] | None = None) -> dict:
+        """通知清單：states 為 None 不篩選，空序列表示不合乎任何狀態（與 delivery 同語意）。
 
-    def pending_notices(self, limit: int = 200, offset: int = 0) -> dict:
-        """已簽發但沒有有效通知（或最後一條已取消）的個案。"""
+        ``plan_ids`` 為計劃級授權的可見計劃集合（規格 §5.2）：通知列本身不帶計劃
+        別，先以個案歸屬投影出計劃再篩選；分頁在篩選後才切片，故 total 與畫面
+        一致（不會出現空頁）。空集合代表不可見任何計劃。
+        """
         with self.store.transaction() as connection:
-            cases = self.store.list(connection)
+            if plan_ids is None:
+                items = delivery.list_notifications(connection, states=states, case_id=case_id,
+                                                    limit=limit, offset=offset)
+                total = delivery.count_notifications(connection, states=states, case_id=case_id)
+                return {"items": items, "total": total, "limit": limit, "offset": offset}
+            visible = self.store.ids_for_plans(connection, list(plan_ids))
+            rows = [row for row in delivery.list_notifications(
+                connection, states=states, case_id=case_id)
+                if row["case_id"] in visible]
+        total = len(rows)
+        window = rows if limit is None else rows[offset:offset + max(0, limit)]
+        return {"items": window, "total": total, "limit": limit, "offset": offset}
+
+    def pending_notices(self, limit: int = 200, offset: int = 0,
+                        plan_ids: list[str] | None = None) -> dict:
+        """已簽發但沒有有效通知（或最後一條已取消）的個案。
+
+        ``plan_ids`` 同 ``notices``：只列出可見計劃內待派發的個案。
+        """
+        with self.store.transaction() as connection:
+            cases = self.store.list(connection, plan_ids=plan_ids)
             active = {row["case_id"] for row in delivery.list_notifications(
                 connection, states=list(self.NOTICE_ACTIVE_STATES))}
         items = []
@@ -537,7 +603,8 @@ class Workspace:
             if not delivery.requeue_notification(connection, notification_id, _now()):
                 raise WorkspaceConflict("只有死信、已取消或退信的通知可以重送。")
             case = self.store.get(connection, row["case_id"])
-            _event(case, "notice_queued", actor, f"通知重送（{notification_id}）。")
+            _event(case, "notice_queued", actor, f"通知重送（{notification_id}）。",
+                   connection=connection)
             self.store.update(connection, case)
             return delivery.get_notification(connection, notification_id)
 
@@ -553,7 +620,7 @@ class Workspace:
             if not delivery.mark_cancelled(connection, notification_id, reason=reason):
                 raise WorkspaceConflict("通知狀態已變更，請重新載入後再操作。")
             case = self.store.get(connection, row["case_id"])
-            _event(case, "notice_cancelled", actor, reason)
+            _event(case, "notice_cancelled", actor, reason, connection=connection)
             self.store.update(connection, case)
             return delivery.get_notification(connection, notification_id)
 
@@ -569,16 +636,34 @@ class Workspace:
             if not delivery.mark_bounced(connection, notification_id, note=note):
                 raise WorkspaceConflict("通知狀態已變更，請重新載入後再操作。")
             case = self.store.get(connection, row["case_id"])
-            _event(case, "notice_bounced", actor, note)
+            _event(case, "notice_bounced", actor, note, connection=connection)
             self.store.update(connection, case)
             return delivery.get_notification(connection, notification_id)
 
     def append_audit(self, case_id: str, action: str, actor: str, detail: str) -> None:
-        """補記稽核事件（worker 的寄送結果掛勾）：只動審計，不遞增業務版本。"""
+        """補記稽核事件（worker 的寄送結果掛勾）：只動審計，不遞增業務版本。
+
+        背景 worker 沒有互動身份，故以「system（通知）」作為審計 actor_id：
+        與人手操作區分開，事後可由 actor_id 一眼看出是自動寄送回報。
+        """
         with self.store.transaction(write=True) as connection:
             case = self.store.get(connection, case_id)
-            _event(case, action, actor, detail)
+            _event(case, action, actor, detail, connection=connection,
+                   actor_id="system（通知）")
             self.store.update(connection, case)
+
+    def case_program(self, case_id: str) -> str:
+        """個案所屬計劃（計劃級授權判定用）；個案不存在即 ``MissingCase``。"""
+        with self.store.transaction() as connection:
+            return self.store.program_of(connection, case_id)
+
+    def notice_plan(self, notification_id: str) -> str:
+        """通知所屬個案的計劃編號（計劃級授權判定用）。"""
+        with self.store.transaction() as connection:
+            row = delivery.get_notification(connection, notification_id)
+            if row is None:
+                raise delivery.MissingNotification("找不到通知記錄。")
+            return self.store.program_of(connection, row["case_id"])
 
     def submit(self, metadata: dict, files: list[tuple[str, bytes]], channel: str,
                *, actor: str | None = None, message_id: str = "") -> dict:
@@ -592,10 +677,11 @@ class Workspace:
                 raise WorkspaceConflict("此計劃已有相同申請編號，請在現有個案補交或更正。")
             return self.get(previous["id"])[0]
         app.docs = parse_attachments(files)
-        case = self._new_case(app, channel, digest, actor=actor, message_id=message_id)
         with self.store.transaction(write=True) as connection:
             previous = self.store.find(connection, app.program, app.app_id)
             if previous is None:
+                case = self._new_case(app, channel, digest, actor=actor,
+                                      message_id=message_id, connection=connection)
                 self.store.insert(connection, case)
             elif previous["receipt"] != digest:
                 raise WorkspaceConflict("此計劃已有相同申請編號，請在現有個案補交或更正。")
@@ -604,14 +690,15 @@ class Workspace:
         return self.get(case["id"])[0]
 
     def seed(self, apps: list[Application], scores: dict[str, list[ReviewScore]]) -> int:
-        candidates = [self._new_case(app, "demo", "demo:" + app.app_id, scores.get(app.app_id)) for app in apps]
         added = 0
         with self.store.transaction(write=True) as connection:
-            for case in candidates:
-                app = case["application"]
-                if self.store.find(connection, app["program"], app["app_id"]) is None:
-                    self.store.insert(connection, case)
-                    added += 1
+            for app in apps:
+                if self.store.find(connection, app.program, app.app_id) is not None:
+                    continue
+                case = self._new_case(app, "demo", "demo:" + app.app_id,
+                                      scores.get(app.app_id), connection=connection)
+                self.store.insert(connection, case)
+                added += 1
         return added
 
     def _edit(self, case_id: str, revision: int, operation, *, post_award: bool = False) -> dict:
@@ -624,7 +711,7 @@ class Workspace:
             if post_award and (not case["decision"] or case["decision"]["outcome"] != "approved"):
                 raise WorkspaceConflict("請先簽發通過結果，再更新項目台帳。")
             batch = self._batch_findings(connection, {case["application"]["program"]})
-            operation(case, batch)
+            operation(case, batch, connection)
             case["revision"] += 1
             self.store.update(connection, case)
             return self._view(case, self._batch_findings(connection, {case["application"]["program"]}))
@@ -635,7 +722,7 @@ class Workspace:
         additions = parse_attachments(files)
         removal_keys = {attachment_key(safe_filename(name)) for name in removed}
 
-        def apply(case, _batch):
+        def apply(case, _batch, connection):
             app = _application(case)
             docs = {attachment_key(doc.name): doc for doc in app.docs if attachment_key(doc.name) not in removal_keys}
             docs.update({attachment_key(doc.name): doc for doc in additions})
@@ -646,21 +733,23 @@ class Workspace:
             program = self.program(app.program)
             case.update(application=asdict(amended), extracted=self._prepare(amended, program),
                         scores=[], resolution=None, rule_version=program.rule_version)
-            _event(case, "materials_updated", actor, f"資料更新，新增或更換 {len(additions)} 份附件。")
+            _event(case, "materials_updated", actor,
+                   f"資料更新，新增或更換 {len(additions)} 份附件。", connection=connection)
 
         return self._edit(case_id, revision, apply)
 
     def score(self, case_id: str, revision: int, scores: list[ReviewScore], actor: str) -> dict:
         actor = _actor(actor)
 
-        def apply(case, _batch):
+        def apply(case, _batch, connection):
             program = self.program(case["application"]["program"])
             errors = aggregate(scores, program)["validation_errors"]
             if errors:
                 raise ValueError(" ".join(errors))
             case.update(scores=[asdict(score) for score in scores], resolution=None)
             names = "、".join(score.reviewer for score in scores) or "未有評分"
-            _event(case, "scores_saved", actor, f"更新評審員：{names}。")
+            _event(case, "scores_saved", actor, f"更新評審員：{names}。",
+                   connection=connection)
 
         return self._edit(case_id, revision, apply)
 
@@ -684,7 +773,7 @@ class Workspace:
         if not isinstance(display_name, str) or not display_name.strip() or len(display_name) > 120:
             raise ValueError("請提供有效的評審姓名。")
 
-        def apply(case, _batch):
+        def apply(case, _batch, connection):
             assignments = case.setdefault("assignments", [])
             if any(row["reviewer_id"] == reviewer_id for row in assignments):
                 raise ValueError("此評審已被指派該個案。")
@@ -693,7 +782,8 @@ class Workspace:
             assignments.append({"reviewer_id": reviewer_id, "display_name": display_name.strip(),
                                 "assigned_at": _now(), "assigned_by": actor,
                                 "status": "assigned", "note": ""})
-            _event(case, "reviewer_assigned", actor, f"指派評審：{display_name.strip()}（{reviewer_id}）。")
+            _event(case, "reviewer_assigned", actor,
+                   f"指派評審：{display_name.strip()}（{reviewer_id}）。", connection=connection)
 
         return self._edit(case_id, revision, apply)
 
@@ -705,12 +795,13 @@ class Workspace:
         if len(note) > 2000:
             raise ValueError("申報說明長度不超過 2,000 個字元。")
 
-        def apply(case, _batch):
+        def apply(case, _batch, connection):
             assignment = self._assignment(case, reviewer_id)
             assignment["note"] = note
             if not has_conflict:
                 assignment["status"] = "declared"
-                _event(case, "conflict_declared", display_name, "申報無利益衝突，可提交評分。")
+                _event(case, "conflict_declared", display_name,
+                       "申報無利益衝突，可提交評分。", connection=connection)
                 return
             assignment["status"] = "recused"
             before = len(case["scores"])
@@ -721,7 +812,7 @@ class Workspace:
             removed = before - len(case["scores"])
             if removed:
                 detail += f"其原有評分（{removed} 行）已移除。"
-            _event(case, "conflict_declared", display_name, detail)
+            _event(case, "conflict_declared", display_name, detail, connection=connection)
 
         return self._edit(case_id, revision, apply)
 
@@ -730,7 +821,7 @@ class Workspace:
         """評審本人提交評分：服務端強制評委名=賬號顯示名，按 reviewer_id 覆寫既有行（upsert）。"""
         reviewer_id = _actor(reviewer_id)
 
-        def apply(case, _batch):
+        def apply(case, _batch, connection):
             assignment = self._assignment(case, reviewer_id)
             if assignment["status"] == "recused":
                 raise ValueError("已申報利益衝突迴避，不可提交評分。")
@@ -746,28 +837,29 @@ class Workspace:
             case["scores"].append(asdict(bound))
             case["resolution"] = None
             assignment["status"] = "submitted"
-            _event(case, "scores_saved", display_name, "評審提交本人評分（身份綁定）。")
+            _event(case, "scores_saved", display_name, "評審提交本人評分（身份綁定）。",
+                   connection=connection)
 
         return self._edit(case_id, revision, apply)
 
     def resolve(self, case_id: str, revision: int, actor: str, reason: str) -> dict:
         actor, reason = _actor(actor), _reason(reason)
 
-        def apply(case, batch):
+        def apply(case, batch, connection):
             assessment, _, basis = self._evaluate(case, batch)
             if not basis or not set(assessment["holds"]) & {"needs_review", "needs_compliance", "pending_deliberation"}:
                 raise WorkspaceConflict("此個案目前毋須記錄人工覆核或複議。")
             if assessment["active_conflicts"]:
                 raise WorkspaceConflict("請安排有利益衝突的評審員迴避並更正評分。")
             case["resolution"] = {"actor": actor, "reason": reason, "basis": basis, "at": _now()}
-            _event(case, "resolution_recorded", actor, reason)
+            _event(case, "resolution_recorded", actor, reason, connection=connection)
 
         return self._edit(case_id, revision, apply)
 
     def sign(self, case_id: str, revision: int, actor: str, reason: str, outcome: str) -> dict:
         actor, reason = _actor(actor), _reason(reason)
 
-        def apply(case, batch):
+        def apply(case, batch, connection):
             assessment, findings, _ = self._evaluate(case, batch)
             if not assessment["approval_allowed" if outcome == "approved" else "decline_allowed"]:
                 raise WorkspaceConflict("個案仍有待處理事項，或分數未達通過門檻。")
@@ -782,7 +874,8 @@ class Workspace:
                 ledger=notice_ledger)
             if "數字幻覺" in notice_hits:
                 _event(case, "output_gate", actor,
-                       f"結果通知含台賬外數字 {notice_hits['數字幻覺']} 處，需人工覆核")
+                       f"結果通知含台賬外數字 {notice_hits['數字幻覺']} 處，需人工覆核",
+                       connection=connection)
             assessment.update(status=outcome, holds=[], approval_allowed=False, decline_allowed=False,
                               notice=notice)
             assessment["todos"] = followup_todos(app.app_id, assessment)
@@ -791,7 +884,8 @@ class Workspace:
                 "rule_version": program.rule_version, "assessment": assessment, "findings": findings,
                 "program_snapshot": asdict(program),  # 簽發版本鎖定：歷史包對應簽發時的規則
             }
-            _event(case, "decision_signed", actor, f"{outcome} · {program.rule_version} · {reason}")
+            _event(case, "decision_signed", actor,
+                   f"{outcome} · {program.rule_version} · {reason}", connection=connection)
 
         return self._edit(case_id, revision, apply)
 
@@ -805,7 +899,7 @@ class Workspace:
                 raise ValueError("里程碑須使用 YYYY-MM-DD 日期。")
         project_status(milestones, reports, payments)
 
-        def apply(case, _batch):
+        def apply(case, _batch, connection):
             # P0-11：撥款計劃合計不得超出核准額度（申請表單的 budget）。
             # 分錄級的日期/金額/實付≤計劃校驗由 Disbursement/PeriodicReport 構造完成。
             scheduled = (sum(Decimal(str(item.amount)) for item in payments) if payments
@@ -816,6 +910,7 @@ class Workspace:
                     f"撥款計劃合計 HK${scheduled:,.0f} 超出核准額度 HK${approved:,.0f}，請調整分期金額。")
             case["project"] = project
             _event(case, "project_updated", actor,
-                   f"{len(milestones)} 項里程碑、{len(payments)} 筆付款記錄及 {len(reports)} 份報告。")
+                   f"{len(milestones)} 項里程碑、{len(payments)} 筆付款記錄及 {len(reports)} 份報告。",
+                   connection=connection)
 
         return self._edit(case_id, revision, apply, post_award=True)
