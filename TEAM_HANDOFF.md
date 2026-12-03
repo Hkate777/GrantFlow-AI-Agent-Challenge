@@ -1,6 +1,8 @@
 # GrantFlow · 團隊交接說明
 
-> 更新日期：2026-12-02 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執、通知派發，以及**企業級信任（OIDC／會話／計劃授權／審計鏈／遷移 CLI）**都已併入**本地** `main`）
+> 企業信任交接文件：[docs/enterprise-trust-handoff.md](docs/enterprise-trust-handoff.md)
+>
+> 更新日期：2026-12-04 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執、通知派發，以及**企業級信任（OIDC／會話／計劃授權／審計鏈／遷移 CLI）**都已併入**本地** `main`）
 > **現況如實（推送與 CI）**：工作區乾淨，但本地 `main` 目前比 `origin/main` **多 34 個提交且尚未 push**；遠端 `main` 停在 2026-11-22 的 P1-04 批次（`origin/main` 最新提交為「P1-04: reviewer assignment…」）。這些本地提交**沒有跑過 CI**——本文件舊版寫的「本地與遠端一致、CI 全綠」只適用於**已推送的舊批次**，不涵蓋 2026-11-23 之後的工作。推送前請先 `git fetch origin` 確認遠端，並以 `git rev-list --count origin/main..HEAD` 查看當時實際差距（本行數字會隨每次本地提交變動）；確切 HEAD 以 `git rev-parse HEAD` 為準，不在本文件寫死 SHA 以免自我過期。
 > 倉庫：https://github.com/Hkate777/GrantFlow-AI-Agent-Challenge （舊名 KK_Garden，GitHub 自動重定向）
 > 本地檢出：`C:\Users\25345\Documents\New project\KK_Garden`
@@ -27,7 +29,7 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 
 | 項目 | 現況 |
 |---|---|
-| 測試 | **608 passed + 7 skipped + 1 已知失敗（2026-11-24；`python -m pytest tests -q`）**——9 個 skip 為默認跳過的真實瀏覽器 E2E（1）、本機缺 opencc（6）、港/紐同日無法驗證跨日（2）；唯一失敗是 vault 檔案權限位的 Windows 環境差異（`st_mode` 無 POSIX 位元），與本輪改動無關。含 `test_assignments`／`test_case_scope`／`test_page_consistency`／`test_storage_projection`／`test_migration`／`test_receipt`／`test_notice`／`test_notice_api`／`test_delivery_queue` |
+| 測試 | **608 passed + 7 skipped + 1 已知失敗（2026-12-04；`python -m pytest tests -q`）**——skip 主要是默認跳過的真實瀏覽器 E2E 與本機環境缺件（數目隨日期／環境略變）；唯一失敗是 vault 檔案權限位的 Windows 環境差異（`st_mode` 無 POSIX 位元），與本輪改動無關。含 `test_assignments`／`test_case_scope`／`test_page_consistency`／`test_storage_projection`／`test_migration`／`test_receipt`／`test_notice`／`test_notice_api`／`test_delivery_queue` |
 | 語言檢查 | 通過（OpenCC `s2hk` 警告模式；`data/demo` 舊簡體輸入已豁免；本輪新增檔案只觸發「查閱→查閲」同類誤判） |
 | Web 冒煙 | `/`、`app.js`、`styles.css`、`/api/program`、`/api/regions`、`/api/cases` 全 200 |
 | 兩線整合 | **已完成**：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
