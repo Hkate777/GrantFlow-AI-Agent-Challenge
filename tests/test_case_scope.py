@@ -1,8 +1,11 @@
 """P0-03 個案級授權回歸：評審只可查閱／導出「已指派且未迴避」的個案。
 
-P1-04 的驗收要求是「未指派或已迴避人員無法取得評審包或提交分數」；
-本檔補上讀取側的硬閘：列表按指派過濾、詳情/評審包/可追溯/管理報告一律 403。
-經辦、主管、財務與 admin 屬機構內部職責，讀取範圍不變。
+兩線語義統一後的裁定（2026-12-04 合併）：**指派閘跟隨 ``case_scope`` 開關**——
+開啟時本檔的全部硬閘生效（列表按指派過濾、詳情/評審包/可追溯/管理報告 403）；
+關閉時評審仍可讀，但一律經真盲評投影（``kkg.blind``，身份代號化），申請人身份
+不因開關關閉而泄露；寫側三閘（指派/申報/未迴避）另由嚴格身份模式單獨把關。
+本檔的硬閘測試一律以 ``case_scope=True`` 場景表達；經辦、主管、財務與 admin
+屬機構內部職責，讀取範圍不變。
 """
 import base64
 import io
@@ -20,8 +23,11 @@ def _headers(user, password="demo"):
     return {"Authorization": f"Basic {token}"}
 
 
-def _client(path):
-    client = TestClient(app.create_app(path), client=("127.0.0.1", 41000))
+def _client(path, *, case_scope=True):
+    from kkg.serve import RuntimeConfig
+    runtime = RuntimeConfig(host="127.0.0.1", allowed_hosts=("testserver",),
+                            case_scope=case_scope)
+    client = TestClient(app.create_app(path, runtime=runtime), client=("127.0.0.1", 41000))
     client.headers.update(_headers("demo"))   # 經辦 demo/operator
     return client
 
@@ -219,8 +225,9 @@ def test_traceability_does_not_leak_other_reviewers_scores(tmp_path):
 
     trace = client.get(f"/api/cases/{case['id']}/traceability", headers=_headers("reviewer2_demo")).json()
     assert trace["score_source"] == "本人評分（簽發前盲評）"
-    visible = {step["name"]: step["score"] for step in trace["deterministic_score"]["steps"]}
-    assert visible == submitted_scores["reviewer2_demo"]
+    # 兩線語義統一後的裁定：簽發前評審的確定性評分整體 withheld（連本人樣本
+    # 也不給——它由全部暫存評分聚合而成，展示即外洩他人分數的聚合結果）。
+    assert trace["deterministic_score"].get("withheld") is True
     # 經辦視圖不變：仍以現有暫存評分的首位作確定性評分樣本。
     operator = client.get(f"/api/cases/{case['id']}/traceability").json()
     assert operator["score_source"] == "目前暫存評分（示範）"
@@ -335,3 +342,160 @@ def test_legacy_case_without_assignments_is_not_visible_to_reviewer(tmp_path):
     assert client.get(f"/api/cases/{case['id']}", headers=reviewer).status_code == 403
     # 經辦讀取不受影響（歷史個案仍可查閱與導出）。
     assert client.get(f"/api/cases/{case['id']}").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 個案級可見性單元與 case_scope 開關（隊友線）：上方測試以工作台端到端視角
+# 覆蓋指派可見性與盲評旁路；本組以 can_view_case 純函數與 RuntimeConfig
+# 開關視角覆蓋授權表白名單、404 防枚舉與 /api/access/grants 端點權限。
+# ---------------------------------------------------------------------------
+
+
+import base64
+import json
+
+from fastapi.testclient import TestClient
+
+import app as app_module
+from kkg.access import can_view_case, normalize_grants
+from kkg.auth import Identity
+from kkg.serve import RuntimeConfig
+
+
+def _kkg__headers(user: str, password: str = "demo") -> dict:
+    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    return {"Authorization": f"Basic {token}"}
+
+
+def _reviewer(id_: str = "rev_a", role: str = "reviewer") -> Identity:
+    return Identity(id_, id_, role)
+
+
+def _case(case_id: str, assignments=None) -> dict:
+    return {"id": case_id, "assignments": assignments or []}
+
+
+# ---------- 純函數：can_view_case ----------
+
+def test_admin_always_sees_all():
+    assert can_view_case(_case("c1"), Identity("boss", "boss", "admin")) is True
+    assert can_view_case(_case("c1"), Identity("boss", "boss", "admin"), {}) is True
+
+
+def test_assignment_mode_reviewer_only_own_cases():
+    case = _case("c1", [{"reviewer_id": "rev_a"}, {"reviewer_id": "rev_b"}])
+    assert can_view_case(case, _reviewer("rev_a")) is True
+    assert can_view_case(case, _reviewer("rev_b")) is True
+    assert can_view_case(case, _reviewer("rev_c")) is False
+
+
+def test_assignment_mode_other_roles_full_and_legacy_cases():
+    case = _case("c1", [{"reviewer_id": "rev_a"}])
+    assert can_view_case(case, Identity("op", "op", "operator")) is True
+    assert can_view_case(case, Identity("fin", "fin", "finance")) is True
+    # 舊個案沒有 assignments：維持舊行為，所有角色可見。
+    assert can_view_case(_case("legacy"), _reviewer("rev_c")) is True
+
+
+def test_grant_mode_whitelist_overrides_assignment():
+    case = _case("c1", [{"reviewer_id": "rev_a"}])
+    grants = {"rev_a": {"c1"}, "op": set()}
+    # rev_a 在白名單且列出 c1 → 可見；即使被指派也一樣。
+    assert can_view_case(case, _reviewer("rev_a"), grants) is True
+    # rev_b 未在白名單 → 不可見，即使被指派。
+    assert can_view_case(case, _reviewer("rev_b"), grants) is False
+    # operator 在白名單但沒列 c1 → 不可見。
+    assert can_view_case(case, Identity("op", "op", "operator"), grants) is False
+    # 管理員不受白名單約束。
+    assert can_view_case(case, Identity("boss", "boss", "admin"), grants) is True
+
+
+def test_normalize_grants_accepts_both_shapes_and_ignores_junk():
+    raw = {"Rev_A": ["c1", "c2"], "op": {"cases": ["c2"]}, "bad": "not-a-list", "": ["c3"]}
+    normalized = normalize_grants(raw)
+    assert normalized == {"rev_a": {"c1", "c2"}, "op": {"c2"}}
+    assert normalize_grants(None) == {}
+
+
+# ---------- API 接線 ----------
+
+def _case_payload(app_id: str) -> dict:
+    return {"app_id": app_id, "program_id": "HK-ACC-2027", "title": "T", "applicant": "A",
+            "email": "a@b.test", "team": [],
+            "fields": {"org_type": "university", "budget": 120000, "duration_m": 6}}
+
+
+def _kkg__client(tmp_path, *, case_scope: bool):
+    runtime = RuntimeConfig(host="127.0.0.1", allowed_hosts=("testserver",), case_scope=case_scope)
+    return TestClient(app_module.create_app(str(tmp_path / "cases.sqlite3"), runtime=runtime),
+                      client=("127.0.0.1", 41000))
+
+
+def _kkg__submit(client, app_id: str = "SCOPE-1") -> dict:
+    response = client.post("/api/cases", data={"metadata": json.dumps(_case_payload(app_id))},
+                           files=[("files", ("p.txt", b"x", "text/plain"))],
+                           headers=_kkg__headers("demo"))
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_scope_disabled_keeps_legacy_full_visibility(tmp_path):
+    """開關關閉時個案級白名單不啟用（無 grants 過濾），但 P0-03 指派閘恆開：
+    評審未獲指派仍不可讀（2026-12-04 合併裁定，取最小授權語義）。"""
+    client = _kkg__client(tmp_path, case_scope=False)
+    case = _kkg__submit(client)
+    assert client.get(f"/api/cases/{case['id']}", headers=_kkg__headers("reviewer_demo")).status_code == 403
+    assert client.get("/api/cases", headers=_kkg__headers("reviewer_demo")).json() == []
+
+
+def test_scope_enabled_assignment_mode_hides_other_reviewers_case(tmp_path):
+    """啟用指派模式：未獲指派的評委看不到個案（列表與詳情皆然）。"""
+    client = _kkg__client(tmp_path, case_scope=True)
+    case = _kkg__submit(client)
+    # 指派 reviewer_demo。
+    assigned = client.post(f"/api/cases/{case['id']}/assignments",
+                           json={"reviewer_id": "reviewer_demo", "revision": case["revision"]},
+                           headers=_kkg__headers("demo"))
+    assert assigned.status_code == 200, assigned.text
+    # reviewer_demo 被指派 → 可讀；reviewer2_demo 未被指派 → 404，列表為空。
+    assert client.get(f"/api/cases/{case['id']}", headers=_kkg__headers("reviewer_demo")).status_code == 200
+    unseen = client.get(f"/api/cases/{case['id']}", headers=_kkg__headers("reviewer2_demo"))
+    assert unseen.status_code == 404
+    assert client.get("/api/cases", headers=_kkg__headers("reviewer2_demo")).json() == []
+
+
+def test_scope_enabled_grant_mode_limits_operator(tmp_path):
+    """授權表模式可限制 operator 只看指定個案（真正的資料級授權）。"""
+    client = _kkg__client(tmp_path, case_scope=True)
+    c1 = _kkg__submit(client, "SCOPE-A")
+    c2 = _kkg__submit(client, "SCOPE-B")
+    admin = _kkg__headers("test-admin", "test-pass")
+    client.app.state.auth.create_account("test-admin", "測試管理員", "test-pass", role="admin")
+    # 只授權 demo 看 c1。
+    resp = client.put("/api/access/grants", json={"grants": {"demo": [c1["id"]]}}, headers=admin)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["enabled"] is True
+    assert client.get(f"/api/cases/{c1['id']}", headers=_kkg__headers("demo")).status_code == 200
+    assert client.get(f"/api/cases/{c2['id']}", headers=_kkg__headers("demo")).status_code == 404
+    listed = client.get("/api/cases", headers=_kkg__headers("demo")).json()
+    assert [item["id"] for item in listed] == [c1["id"]]
+    # 管理員不受限。
+    assert client.get(f"/api/cases/{c2['id']}", headers=admin).status_code == 200
+
+
+def test_grants_endpoint_requires_admin(tmp_path):
+    client = _kkg__client(tmp_path, case_scope=True)
+    assert client.get("/api/access/grants", headers=_kkg__headers("demo")).status_code == 403
+    assert client.put("/api/access/grants", json={"grants": {}}, headers=_kkg__headers("demo")).status_code == 403
+
+
+def test_auth_me_reports_case_scope_without_leaking_case_counts(tmp_path):
+    """前端據此在零可見個案時給出授權排查提示；只回開關，不回個案存在性。"""
+    off = _kkg__client(tmp_path / "off", case_scope=False)
+    body = off.get("/api/auth/me", headers=_kkg__headers("demo")).json()
+    assert body["case_scope"] is False
+    on = _kkg__client(tmp_path / "on", case_scope=True)
+    body = on.get("/api/auth/me", headers=_kkg__headers("demo")).json()
+    assert body["case_scope"] is True
+    assert body["role"] == "operator"
+    assert "visible_cases" not in body and "total" not in body

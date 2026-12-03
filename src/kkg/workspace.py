@@ -339,29 +339,32 @@ class Workspace:
         }
 
     def list(self, *, limit: int | None = None, offset: int = 0,
-             reviewer_id: str | None = None, plan_ids: list[str] | None = None) -> dict:
+             reviewer_id: str | None = None, plan_ids: list[str] | None = None,
+             viewer: object = None, grants: dict | None = None) -> dict:
         """個案列表。默認全量（舊行為）；傳 limit/offset 時分頁並回傳總數。
 
-        P0-03：傳 reviewer_id 時只回傳本人被指派且未迴避的個案，total 同步為
-        過濾後數量（前端分頁不會出現空頁錯位）。
-        P0-10：批次發現按計劃全集計算，任一頁、詳情與評審包對同一案一致。
-        規格 §5.2：``plan_ids`` 為計劃級授權的可見計劃集合，過濾在 SQL 內完成；
-        傳空序列代表不可見任何計劃（回空結果，不是放行全部）。
+        過濾兩線並存：``plan_ids`` 為計劃級授權的可見計劃集合（SQL 內過濾，空
+        序列代表不可見任何計劃）；``reviewer_id`` 為 P0-03 指派可見性（評審只見
+        本人被指派且未迴避的個案，total 同步縮小）；``viewer``/``grants`` 為
+        case_scope 開啟時的個案級白名單（P0-02/03）。P0-10：批次發現按計劃全集
+        計算，任一頁、詳情與評審包對同一案一致。
         """
         if limit is not None and limit < 0:
             raise ValueError("limit 不可為負數。")
         if offset < 0:
             raise ValueError("offset 不可為負數。")
         with self.store.transaction() as connection:
-            if reviewer_id is None:
-                records = self.store.list(connection, limit=limit, offset=offset,
-                                          program_ids=plan_ids)
-                total = self.store.count(connection, program_ids=plan_ids)
-            else:
+            if reviewer_id is not None:
                 ids = self.store.assigned_ids(connection, reviewer_id, program_ids=plan_ids)
                 total = len(ids)
                 window = ids[offset:] if limit is None else ids[offset:offset + limit]
                 records = [self.store.get(connection, case_id) for case_id in window]
+            else:
+                records = self.store.list(connection, limit=limit, offset=offset,
+                                          program_ids=plan_ids,
+                                          viewer=viewer, grants=grants)
+                total = self.store.count(connection, program_ids=plan_ids,
+                                         viewer=viewer, grants=grants)
             batch = self._batch_findings(connection, {record["application"]["program"]
                                                       for record in records})
         fields = ("id", "channel", "revision", "received_at")
@@ -377,9 +380,11 @@ class Workspace:
             return {"items": items, "total": len(items)}
         return {"items": items, "total": total, "limit": limit, "offset": offset}
 
-    def get(self, case_id: str) -> tuple[dict, Application]:
+    def get(self, case_id: str, *, viewer: object = None,
+            grants: dict | None = None) -> tuple[dict, Application]:
         with self.store.transaction() as connection:
-            case = self.store.get(connection, case_id)
+            # 只有目標個案做可見性檢查；批次查找其他個案需全量，否則批處結果會缺失。
+            case = self.store.get(connection, case_id, viewer=viewer, grants=grants)
             batch = self._batch_findings(connection, {case["application"]["program"]})
         return self._view(case, batch), _application(case)
 
@@ -701,9 +706,12 @@ class Workspace:
                 added += 1
         return added
 
-    def _edit(self, case_id: str, revision: int, operation, *, post_award: bool = False) -> dict:
+    def _edit(self, case_id: str, revision: int, operation, *, post_award: bool = False,
+              viewer: object = None, grants: dict | None = None) -> dict:
+        # 寫操作強制過可見性閘門：viewer/grants 由 API 層按服務端身份構造。
+        # 下沉到此處而非逐端點呼叫，避免日後新增寫端點時忘記接線而再次寫穿。
         with self.store.transaction(write=True) as connection:
-            case = self.store.get(connection, case_id)
+            case = self.store.get(connection, case_id, viewer=viewer, grants=grants)
             if case["revision"] != revision:
                 raise WorkspaceConflict("此個案已更新。請重新載入後再操作。")
             if case["decision"] and not post_award:
@@ -717,7 +725,8 @@ class Workspace:
             return self._view(case, self._batch_findings(connection, {case["application"]["program"]}))
 
     def amend(self, case_id: str, revision: int, actor: str, metadata: dict,
-              files: list[tuple[str, bytes]], removed: list[str]) -> dict:
+              files: list[tuple[str, bytes]], removed: list[str], *,
+              viewer: object = None, grants: dict | None = None) -> dict:
         actor = _actor(actor)
         additions = parse_attachments(files)
         removal_keys = {attachment_key(safe_filename(name)) for name in removed}
@@ -736,9 +745,10 @@ class Workspace:
             _event(case, "materials_updated", actor,
                    f"資料更新，新增或更換 {len(additions)} 份附件。", connection=connection)
 
-        return self._edit(case_id, revision, apply)
+        return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
-    def score(self, case_id: str, revision: int, scores: list[ReviewScore], actor: str) -> dict:
+    def score(self, case_id: str, revision: int, scores: list[ReviewScore], actor: str, *,
+              viewer: object = None, grants: dict | None = None) -> dict:
         actor = _actor(actor)
 
         def apply(case, _batch, connection):
@@ -751,7 +761,7 @@ class Workspace:
             _event(case, "scores_saved", actor, f"更新評審員：{names}。",
                    connection=connection)
 
-        return self._edit(case_id, revision, apply)
+        return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
     # ---------- P1-04：評審指派、利益申報與身份綁定的獨立評分 ----------
 
@@ -764,7 +774,8 @@ class Workspace:
                 return row
         raise ValueError("評審未被指派此個案。")
 
-    def assign(self, case_id: str, revision: int, actor: str, reviewer_id: str, display_name: str) -> dict:
+    def assign(self, case_id: str, revision: int, actor: str, reviewer_id: str, display_name: str, *,
+               viewer: object = None, grants: dict | None = None) -> dict:
         """經辦把 reviewer 賬號指派到個案（賬號存在性/角色/啓用狀態由 API 層對 auth 校驗）。"""
         actor = _actor(actor)
         if not isinstance(reviewer_id, str) or not reviewer_id.strip() or len(reviewer_id) > 120:
@@ -785,10 +796,11 @@ class Workspace:
             _event(case, "reviewer_assigned", actor,
                    f"指派評審：{display_name.strip()}（{reviewer_id}）。", connection=connection)
 
-        return self._edit(case_id, revision, apply)
+        return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
     def declare(self, case_id: str, revision: int, reviewer_id: str, display_name: str,
-                has_conflict: bool, note: str = "") -> dict:
+                has_conflict: bool, note: str = "", *,
+                viewer: object = None, grants: dict | None = None) -> dict:
         """被指派評審申報利益衝突；申報有衝突即迴避（已有評分一併移除並記錄審計）。"""
         reviewer_id = _actor(reviewer_id)
         note = (note or "").strip()
@@ -814,10 +826,11 @@ class Workspace:
                 detail += f"其原有評分（{removed} 行）已移除。"
             _event(case, "conflict_declared", display_name, detail, connection=connection)
 
-        return self._edit(case_id, revision, apply)
+        return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
     def score_own(self, case_id: str, revision: int, reviewer_id: str, display_name: str,
-                  criteria: dict, comment: str = "") -> dict:
+                  criteria: dict, comment: str = "", *,
+                  viewer: object = None, grants: dict | None = None) -> dict:
         """評審本人提交評分：服務端強制評委名=賬號顯示名，按 reviewer_id 覆寫既有行（upsert）。"""
         reviewer_id = _actor(reviewer_id)
 
@@ -840,9 +853,10 @@ class Workspace:
             _event(case, "scores_saved", display_name, "評審提交本人評分（身份綁定）。",
                    connection=connection)
 
-        return self._edit(case_id, revision, apply)
+        return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
-    def resolve(self, case_id: str, revision: int, actor: str, reason: str) -> dict:
+    def resolve(self, case_id: str, revision: int, actor: str, reason: str, *,
+                viewer: object = None, grants: dict | None = None) -> dict:
         actor, reason = _actor(actor), _reason(reason)
 
         def apply(case, batch, connection):
@@ -854,9 +868,10 @@ class Workspace:
             case["resolution"] = {"actor": actor, "reason": reason, "basis": basis, "at": _now()}
             _event(case, "resolution_recorded", actor, reason, connection=connection)
 
-        return self._edit(case_id, revision, apply)
+        return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
-    def sign(self, case_id: str, revision: int, actor: str, reason: str, outcome: str) -> dict:
+    def sign(self, case_id: str, revision: int, actor: str, reason: str, outcome: str, *,
+             viewer: object = None, grants: dict | None = None) -> dict:
         actor, reason = _actor(actor), _reason(reason)
 
         def apply(case, batch, connection):
@@ -887,9 +902,10 @@ class Workspace:
             _event(case, "decision_signed", actor,
                    f"{outcome} · {program.rule_version} · {reason}", connection=connection)
 
-        return self._edit(case_id, revision, apply)
+        return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
-    def track(self, case_id: str, revision: int, actor: str, project: dict) -> dict:
+    def track(self, case_id: str, revision: int, actor: str, project: dict, *,
+              viewer: object = None, grants: dict | None = None) -> dict:
         actor = _actor(actor)
         milestones, reports, payments = _project(project)
         for item in milestones:
@@ -913,4 +929,4 @@ class Workspace:
                    f"{len(milestones)} 項里程碑、{len(payments)} 筆付款記錄及 {len(reports)} 份報告。",
                    connection=connection)
 
-        return self._edit(case_id, revision, apply, post_award=True)
+        return self._edit(case_id, revision, apply, post_award=True, viewer=viewer, grants=grants)

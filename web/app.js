@@ -244,7 +244,23 @@ function readRoute() {
   return { view: "list", queue: queues.some((queue) => queue.key === key) ? key : "all" };
 }
 
+const TOKEN_KEY = "grantflow.session.token";
+
+function sessionToken() {
+  try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; }
+}
+
+function setSessionToken(token) {
+  try {
+    if (token) sessionStorage.setItem(TOKEN_KEY, token);
+    else sessionStorage.removeItem(TOKEN_KEY);
+  } catch { /* 私隱模式下 storage 不可用，降級為不持久化 */ }
+}
+
 async function api(path, options = {}) {
+  const headers = { Accept: "application/json", ...options.headers };
+  const token = sessionToken();
+  if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
   let response;
   try {
     // CSRF 雙提交：Cookie 會話的所有變更請求都必須帶 X-CSRF-Token（規格 §4.2、§10）。
@@ -265,6 +281,8 @@ async function api(path, options = {}) {
     if (response.status === 204) return null;
     if (data !== null) return data;
   }
+  // Bearer 會話失效時清除本機 token，讓下次操作回到登入流程。
+  if (response.status === 401 && token) setSessionToken("");
   const detail = data?.detail;
   const description = Array.isArray(detail) ? detail.map((item) => item.msg || valueText(item)).join("。") : detail;
   // 規格 §9：計劃級授權的拒絕要先說清楚是「沒有這個計劃的權限」，再帶伺服器具體原因；
@@ -423,6 +441,7 @@ function registerRows(target, count) {
     }
     const empty = !state.cases.length;
     const filtered = Boolean(state.query || state.statusFilter || state.programFilter || state.queue !== "all");
+    const scoped = empty && Boolean(state.me?.case_scope) && state.me.role !== "admin";
     const actions = el("div", "actions");
     if (empty) {
       actions.append(link("新增申請", "#/new", "button primary", "plus"), button("匯入示範個案", importDemo));
@@ -440,8 +459,10 @@ function registerRows(target, count) {
       }));
     }
     target.replaceChildren(el("div", "empty-state", el("span", "empty-icon", icon("tray")),
-      el("h2", "", empty ? "登記冊未有個案" : "沒有符合條件的個案"),
-      el("p", "muted", empty ? "可用表單錄入一宗申請，或匯入一封已儲存的電郵。" : "請調整搜尋字詞或篩選條件。"), actions));
+      el("h2", "", scoped ? "目前沒有可見個案" : empty ? "登記冊未有個案" : "沒有符合條件的個案"),
+      el("p", "muted", scoped
+        ? "若機構已啟用個案級授權，請確認本帳號已列入授權表或已獲指派個案；你無權查看的個案不會在此顯示。"
+        : empty ? "可用表單錄入一宗申請，或匯入一封已儲存的電郵。" : "請調整搜尋字詞或篩選條件。"), actions));
     return;
   }
   const rows = records.map((record) => {
@@ -549,7 +570,7 @@ async function loadCase(id, focus = false, refreshList = false) {
     const record = await api(casePath(id));
     if (request !== state.caseRequest) return;
     state.activeCase = record;
-    if (state.traceData?.id !== id) state.traceData = null;
+    state.traceData = null; // 個案內容可能已變動，可追溯物料須重新生成
     if (refreshList) upsertRecord(record);
     renderBreadcrumbs();
     renderCase(focus);
@@ -693,8 +714,8 @@ function myScoreForm(record, program) {
 function conflictForm(record, hasConflict) {
   const note = input("textarea", "");
   const items = hasConflict
-    ? [field("申報說明（選填）", note, "可記錄衝突性質，例如與申請團隊的關係。確認後你會被迴避，已交評分將被移除。", true)]
-    : [el("p", "hint", "確認與此個案無利益衝突後，即可填寫並提交評分。")];
+    ? [field("申報說明（選填）", note, "申請人身份已匿名；如你知悉與此個案有利益關係，請申報。確認後你會被迴避，已交評分將被移除。", true)]
+    : [el("p", "hint", "申請人身份已匿名；服務端亦會按衝突規則自動核對。確認無利益衝突後即可評分。")];
   return saveForm(hasConflict ? "申報利益衝突（迴避）" : "申報無利益衝突", items, {
     inCase: true, label: "確認申報", success: "已記錄利益申報。",
     submit: () => jsonRequest(`${casePath(record.id)}/conflict`, "POST",
@@ -897,6 +918,10 @@ function complianceView(data) {
 
 function scoreView(data) {
   const score = data.deterministic_score || {};
+  if (score.withheld) {
+    return panel("確定性評分", el("p", "line-detail", valueText(score.note || "確定性評分由全部暫存評分聚合而成，簽發前不對評委顯示。")),
+      el("span", "hint", "簽發後顯示"));
+  }
   const steps = score.steps || [];
   const rows = steps.map((step) => [valueText(step.name), numberText(step.score), numberText(step.max_score),
     numberText(step.weight), numberText(step.contribution)]);
@@ -1349,6 +1374,7 @@ function saveForm(title, items, options) {
       if (state.route === activeRoute) {
         if (activeRoute.view === "case") {
           state.activeCase = record;
+          state.traceData = null; // 提交評分／簽批後物料已過期
           state.editor = null;
           renderBreadcrumbs();
           renderCase(true);
@@ -1658,7 +1684,7 @@ document.querySelector(".skip-link").addEventListener("click", (event) => { even
 demoButton.addEventListener("click", importDemo);
 window.addEventListener("hashchange", () => navigate());
 
-// ---------- 身份、登出與登入導向（規格 §9） ----------
+// ---------- 身份、登出與登入導向（規格 §9；OIDC Cookie 流） ----------
 
 const identityNode = document.querySelector("#identity");
 
@@ -1741,11 +1767,94 @@ function renderIdentity() {
   identityNode.replaceChildren(...nodes);
 }
 
+// ---------- Bearer 會話的登入對話框與頂欄控制（隊友線） ----------
+
+function renderAuthControls() {
+  const toggle = document.querySelector("#auth-toggle");
+  const identity = document.querySelector("#auth-identity");
+  if (!toggle || !identity) return;
+  toggle.hidden = false;
+  if (state.me) {
+    toggle.textContent = "登出";
+    identity.textContent = `${state.me.display_name}（${state.me.role}）`;
+    identity.hidden = state.me.auth_method !== "bearer";
+  } else {
+    toggle.textContent = "登入";
+    identity.hidden = true;
+  }
+}
+
+function showLoginDialog() {
+  document.querySelector("#login-backdrop")?.remove();
+  const username = el("input");
+  username.type = "text";
+  username.autocomplete = "username";
+  username.placeholder = "賬號";
+  const password = el("input");
+  password.type = "password";
+  password.autocomplete = "current-password";
+  password.placeholder = "口令";
+  const message = el("p", "message");
+  const submit = button("登入", async () => {
+    submit.disabled = true;
+    message.textContent = "正在登入…";
+    try {
+      const result = await api("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: username.value.trim(), password: password.value }),
+      });
+      setSessionToken(result.token);
+      document.querySelector("#login-backdrop")?.remove();
+      await loadMe();
+      notice(`已登入：${result.display_name}`, "ok");
+      navigate(false);
+      state.listReady = false;
+      if (!state.registryLoading) reloadRegistry();
+    } catch (error) {
+      message.textContent = error.message || "登入失敗。";
+      submit.disabled = false;
+    }
+  }, "primary");
+  const cancel = button("取消", () => document.querySelector("#login-backdrop")?.remove());
+  const form = el("div", "login-card",
+    el("h2", "", "登入工作台"),
+    el("div", "stack",
+      field("賬號", username), field("口令", password), message,
+      el("div", "row", submit, cancel)));
+  form.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") submit.click();
+  });
+  const backdrop = el("div", "login-backdrop", form);
+  backdrop.id = "login-backdrop";
+  document.body.append(backdrop);
+  username.focus();
+}
+
+async function toggleAuth() {
+  if (!state.me) return showLoginDialog();
+  const token = sessionToken();
+  if (token) {
+    try { await api("/api/auth/logout", { method: "POST" }); } catch { /* 服務端可能已過期，本機仍清除 */ }
+  }
+  setSessionToken("");
+  state.me = null;
+  renderAuthControls();
+  demoButton.hidden = false;
+  notice("已登出。Basic 瀏覽器快取可能仍有效，請關閉瀏覽器以完全登出。", "ok");
+  state.listReady = false;
+  navigate(false);
+  if (!state.registryLoading) reloadRegistry();
+}
+
 async function loadMe() {
   // P1-04：取得登入角色以顯隱界面；取得失敗（未登入/舊後端）時保持原有界面，服務端仍為硬閘。
   try {
     state.me = await api("/api/auth/me");
-    demoButton.hidden = !["operator", "admin"].includes(state.me.role);
+    demoButton.hidden = Boolean(state.me) && !["operator", "admin"].includes(state.me.role);
+    if (state.me?.demo_mode) {
+      notice("本機演示模式：弱口令賬號與批量評分便捷通道已開啟，禁止用於真實評審。如要啟用身份綁定，請以 GRANTFLOW_ENFORCE_IDENTITY=1 啟動。", "error", true);
+    }
   } catch (error) {
     state.me = null;
     // 規格 §9：只有部署真的配置了機構單一登入才把人導向 /login；本機口令模式維持
@@ -1757,7 +1866,10 @@ async function loadMe() {
     }
   }
   renderIdentity();
+  renderAuthControls();
 }
+
+document.querySelector("#auth-toggle")?.addEventListener("click", toggleAuth);
 
 loadMe().finally(() => {
   if (state.redirecting) return;

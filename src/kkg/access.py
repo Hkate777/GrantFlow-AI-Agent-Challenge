@@ -135,3 +135,80 @@ def backfill_plan_members(store: AuthStore, program_ids: Iterable[str], *,
     changed = store.ensure_plan_members(plans, connection=connection, dry_run=dry_run)
     return {"accounts": account_count, "memberships": account_count * len(plans),
             "changed": changed}
+
+
+# ---------------------------------------------------------------------------
+# 個案級可見性（隊友線 P0-02/03）：與上方的計劃級授權是兩層互補——
+# AccessControl 回答「這個人在某計劃裡能做什麼」，以下函式回答
+# 「這個人能看哪幾個案子」。授權表白名單模式與指派模式見各函式說明。
+# ---------------------------------------------------------------------------
+
+
+from typing import Any, Mapping
+
+
+class CaseNotVisible(LookupError):
+    """個案存在但當前身份無權查看：對外按「找不到」處理，避免枚舉。"""
+
+
+ADMIN_ROLE = "admin"
+REVIEWER_ROLE = "reviewer"
+
+
+def _role(identity: Any) -> str:
+    return str(getattr(identity, "role", "") or "").casefold()
+
+
+def _account(identity: Any) -> str:
+    return str(getattr(identity, "account_id", "") or "").casefold()
+
+
+def can_view_case(case: dict, identity: Any,
+                  grants: Mapping[str, set[str]] | None = None) -> bool:
+    """判定 ``identity`` 是否可見 ``case``；不做任何修改。
+
+    ``grants`` 為 ``None`` 表示未啟用白名單，走指派模式；給定字典（可為空）
+    即啟用白名單。空字典代表尚未授權任何人（管理員除外）。
+    """
+    if _role(identity) == ADMIN_ROLE:
+        return True
+    account = _account(identity)
+    if not account:
+        return False
+    if grants is not None:
+        allowed = grants.get(account)
+        return allowed is not None and str(case.get("id", "")) in allowed
+    if _role(identity) != REVIEWER_ROLE:
+        return True
+    assignments = case.get("assignments") or []
+    if not assignments:
+        # 舊個案沒有指派概念，維持原有可見性。
+        return True
+    return any(str(row.get("reviewer_id", "")).casefold() == account
+               for row in assignments if isinstance(row, Mapping))
+
+
+def grant_key(account_id: str) -> str:
+    """授權表鍵的正規化：與登入帳號一致，大小寫不敏感。"""
+    return str(account_id or "").strip().casefold()
+
+
+def normalize_grants(raw: Any) -> dict[str, set[str]]:
+    """把外部傳入的授權表正規化為 ``{account_id: {case_id, ...}}``。
+
+    接受 ``{"帳號": ["案A", "案B"]}`` 或 ``{"帳號": {"cases": [...]}}`` 兩種
+    形狀；無效條目略過，不拋例外，避免管理員設定錯誤時令整個工作台不可用。
+    """
+    result: dict[str, set[str]] = {}
+    if not isinstance(raw, Mapping):
+        return result
+    for account, value in raw.items():
+        key = grant_key(str(account))
+        if not key:
+            continue
+        if isinstance(value, Mapping):
+            value = value.get("cases", ())
+        if isinstance(value, str) or not isinstance(value, (list, tuple, set)):
+            continue
+        result[key] = {str(case_id) for case_id in value if str(case_id).strip()}
+    return result

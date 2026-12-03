@@ -66,19 +66,40 @@ class CaseStore:
     @staticmethod
     def list(connection: sqlite3.Connection, program_id: str | None = None,
              limit: int | None = None, offset: int = 0,
-             program_ids: list[str] | None = None) -> list[dict]:
-        query = "SELECT payload FROM cases"
-        where, params = CaseStore._scope(program_id, program_ids)
-        query += where + " ORDER BY rowid DESC LIMIT ? OFFSET ?"
-        params.extend([-1 if limit is None else limit, offset])
-        return [json.loads(row[0]) for row in connection.execute(query, params)]
+             program_ids: list[str] | None = None, *, viewer: object = None,
+             grants: dict | None = None) -> list[dict]:
+        """列出個案。兩層過濾：計劃級（SQL WHERE）先收窄，個案級（可見性）後精篩。
+
+        順序：計劃子句 → 排序 → 反序列化 → 可見性過濾 → 分頁。提供 ``viewer``
+        時 SQL 端不帶 LIMIT（過濾後行數不可預知），由 Python 切片分頁，確保
+        review 不會因被過濾掉的個案而出現空頁錯位；未提供 viewer 時維持舊的
+        SQL 分頁行為。
+        """
+        from .access import can_view_case
+
+        where, where_params = CaseStore._scope(program_id, program_ids)
+        query = "SELECT payload FROM cases" + where + " ORDER BY rowid DESC"
+        if viewer is None:
+            query += " LIMIT ? OFFSET ?"
+            params = list(where_params)
+            params.extend([-1 if limit is None else limit, offset])
+            return [json.loads(row[0]) for row in connection.execute(query, params)]
+        rows = [json.loads(row[0]) for row in connection.execute(query, list(where_params))]
+        rows = [row for row in rows if can_view_case(row, viewer, grants)]
+        if limit is not None:
+            return rows[offset:offset + limit]
+        return rows[offset:] if offset else rows
 
     @staticmethod
     def count(connection: sqlite3.Connection, program_id: str | None = None,
-              program_ids: list[str] | None = None) -> int:
-        where, params = CaseStore._scope(program_id, program_ids)
-        row = connection.execute("SELECT COUNT(*) FROM cases" + where, params).fetchone()
-        return int(row[0])
+              program_ids: list[str] | None = None, *, viewer: object = None,
+              grants: dict | None = None) -> int:
+        if viewer is None:
+            where, params = CaseStore._scope(program_id, program_ids)
+            row = connection.execute("SELECT COUNT(*) FROM cases" + where, params).fetchone()
+            return int(row[0])
+        return len(CaseStore.list(connection, program_id=program_id,
+                                  program_ids=program_ids, viewer=viewer, grants=grants))
 
     @staticmethod
     def program_of(connection: sqlite3.Connection, case_id: str) -> str:
@@ -179,11 +200,18 @@ class CaseStore:
                 app.get("applicant"), app.get("email"), (app.get("fields") or {}).get("budget"))
 
     @staticmethod
-    def get(connection: sqlite3.Connection, case_id: str) -> dict:
+    def get(connection: sqlite3.Connection, case_id: str, *, viewer: object = None,
+            grants: dict | None = None) -> dict:
+        from .access import CaseNotVisible, can_view_case
+
         row = connection.execute("SELECT payload FROM cases WHERE id = ?", (case_id,)).fetchone()
         if row is None:
             raise MissingCase("找不到申請個案。")
-        return json.loads(row[0])
+        case = json.loads(row[0])
+        if viewer is not None and not can_view_case(case, viewer, grants):
+            # 個案存在但無權查看：回報「找不到」，避免外界枚舉個案 ID。
+            raise CaseNotVisible("找不到申請個案。")
+        return case
 
     @staticmethod
     def snapshot(connection: sqlite3.Connection, case_id: str) -> dict | None:

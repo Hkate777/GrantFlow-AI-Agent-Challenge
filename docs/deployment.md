@@ -59,6 +59,7 @@
 | `GRANTFLOW_NOTICE_BACKOFF_BASE` | 重試退避基數（秒），實際延遲為 base × 2^(n-1) | `30` |
 | `GRANTFLOW_NOTICE_BACKOFF_CAP` | 重試退避上限（秒） | `3600` |
 | `GRANTFLOW_NOTICE_SEND_TIMEOUT` | 判定 `sending` 逾時的秒數；逾時由下一輪回收並算一次嘗試 | `120` |
+| `GRANTFLOW_CASE_SCOPE` | 設為 `1` 才啟用個案級授權（讀寫皆過濾）；不設則授權表等於未啟用 | `false` |
 
 數值變數會被夾在合理範圍內，例如連線埠限制在 1 至 65535、worker 間隔下限 0.1 秒、嘗試次數下限 1、逾時下限 1 秒、退避不為負。非數字或非有限值（`inf`／`nan`）不是合法設定：worker 的間隔／次數／退避／逾時會回退到預設值（且只在 `GRANTFLOW_WORKER` 啟用時才解析，停用 worker 不會因這些變數打錯而啟動失敗）；SMTP 的 `GRANTFLOW_SMTP_PORT`／`GRANTFLOW_SMTP_TIMEOUT` 在遠端模式仍會令啟動失敗（超範圍值先夾緊、不中止），本機模式則回落 `file` 並在日誌說明。
 
@@ -116,6 +117,8 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify  # �
 - **退出碼**：`0` 成功／覆核通過；`1` 遷移失敗或覆核發現不一致（缺表、缺成員、鏈異常、缺創世事件）；`2` 參數或環境問題（找不到資料庫／配置）。
 - **遷移後收窄權限**：遷移慣例是「全員加入所有既有計劃」以維持升級前的可見範圍；上線後應以 `GET/POST/DELETE /api/plans/{program_id}/members`（admin）逐一收窄到實際職責，並保留 `access_denied`／`plan_member_granted`／`plan_member_revoked` 審計記錄。
 - 遷移**不回填歷史審計**：啟用前的操作只留在個案 `audit` 投影中；鏈從創世事件起算。
+
+啟用 `GRANTFLOW_CASE_SCOPE=1` 時，授權表（`GET/PUT /api/access/grants`）須包含**所有需要寫操作的帳號**，不限評委：經辦要收件指派、主管要簽發、財務要登記台帳，任一角色未列入，其讀寫都會收到「找不到個案」。這是個案存在但無權查看時刻意與不存在同碼的設計，避免外界枚舉個案，不是權限故障。管理員不受白名單約束。排查時先以該帳號登入 `GET /api/auth/me` 確認 `case_scope` 為 `true`，再請管理員檢查 `PUT /api/access/grants` 是否漏登該帳號。工作台在啟用個案授權而目前帳號零可見個案時，列表頁會顯示對應提示，說明從何處查起。
 
 ## 三、雲端範例
 

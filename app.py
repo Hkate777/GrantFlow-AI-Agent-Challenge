@@ -37,7 +37,7 @@ sys.path.insert(0, str(BASE / "src"))
 
 from kkg import __version__
 from kkg import audit as audit_std
-from kkg.access import AccessControl
+from kkg.access import AccessControl, CaseNotVisible, grant_key, normalize_grants
 from kkg.auth import (PLAN_ROLES, AccountDisabled, AuthError, AuthStore, Forbidden,
                       Identity)
 from kkg.delivery import DeliveryWorker, MissingNotification, ensure_schema
@@ -145,6 +145,7 @@ class MilestoneRow(Input):
     name: str = Field(max_length=200)
     due: str
     status: Literal["pending", "done"] = "pending"
+    funding_release: StrictFloat = 0  # 里程碑關聯撥款，供台賬合計校驗
 
 
 class ReportRow(Input):
@@ -699,21 +700,19 @@ RECEIPT_NOTE = ("本回執只確認系統已收到申請，不代表受理、通
 
 
 def _blind(detail: dict, identity: Identity) -> dict:
-    """P1-04 盲評投影：評審角色在簽發前只見自己的評分與狀態
-    （他人評分、加權總分、分歧標記均不可見；簽發後個案全量可見）。
+    """真盲評投影（``kkg.blind``）＋ 跨案批次發現遮蔽（P0-03）的功能並集。
 
-    P0-03：不論是否已簽發，評審見到的跨個案批次發現一律遮蔽其他申請編號
-    （與 workspace.traceability 共用同一套遮罩，避免詳情／評審包／可追溯不一致）。
+    身份（機構/電郵/團隊/聯絡人/檔名）代號化、他人評分與彙總移除、簽發後回傳
+    全量（``blind_projection``）；在此之上不論是否已簽發，評審見到的跨個案批次
+    發現一律遮蔽其他申請編號（與 workspace.traceability 共用同一套遮罩）。
     """
-    if identity.role != "reviewer":
-        return detail
-    masked = mask_foreign_app_ids(detail.get("findings") or [], detail.get("app_id") or "")
-    if detail.get("decision"):
-        return {**detail, "findings": masked}
-    mine = [row for row in detail["scores"] if row.get("reviewer_id") == identity.account_id]
-    assessment = {key: detail["assessment"][key] for key in ("status", "holds", "todos")
-                  if key in detail["assessment"]}
-    return {**detail, "findings": masked, "scores": mine, "assessment": assessment}
+    from kkg.blind import blind_projection
+    from kkg.workspace import mask_foreign_app_ids
+    projected = blind_projection(detail, identity)
+    if getattr(identity, "role", None) != "reviewer":
+        return projected
+    masked = mask_foreign_app_ids(projected.get("findings") or [], detail.get("app_id") or "")
+    return {**projected, "findings": masked}
 
 
 def _require_case_access(detail: dict, identity: Identity,
@@ -753,6 +752,12 @@ def _notice_audit_callback(workspace: Workspace):
     return record
 
 
+def _blind_app(app, detail: dict, identity: Identity):
+    """評審包導出的盲評視圖：與詳情投影共用身份詞表，避免導出時泄露身份。"""
+    from kkg.blind import blind_application
+    return blind_application(app, detail, identity)
+
+
 def create_app(database: str | Path | None = None, configs: Path | None = None,
                runtime: RuntimeConfig | None = None,
                start_worker: bool | None = None,
@@ -772,10 +777,10 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     session_idle, _ = env_number(auth_environment, "GRANTFLOW_SESSION_IDLE_HOURS",
                                  DEFAULT_IDLE_HOURS, kind=float, minimum=0.1)
     created = auth_store.ensure_defaults(os.environ.get("GRANTFLOW_BOOTSTRAP_PASSWORD"),
-                                         demo=not runtime.remote_access)
-    if runtime.remote_access:
+                                         demo=not runtime.strict_identity)
+    if runtime.strict_identity:
         # 即使沿用了本機演示資料庫，遠端部署也一律停用弱口令角色賬號。
-        for demo_account in ("demo", "reviewer_demo", "approver_demo", "finance_demo"):
+        for demo_account in ("demo", "reviewer_demo", "reviewer2_demo", "approver_demo", "finance_demo"):
             auth_store.set_disabled(demo_account, disabled=True)
     if "admin" in created:
         print(f"[auth] 初始管理員：admin / {created['admin']}（請立即記錄並更換口令）")
@@ -848,6 +853,37 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         finally:
             if worker is not None:
                 worker.stop()
+
+    # P0-02/03 骨架：個案級授權表持久化在 DB 同目錄的 case_grants.json。
+    # 檔案不存在 = 未設定任何授權；case_scope 開關決定是否啟用過濾。
+    grants_path = Path(database).parent / "case_grants.json"
+
+    def _load_grants() -> dict[str, set[str]] | None:
+        # 檔案不存在 = 未設定白名單 → 回 None 走指派模式；檔案存在（哪怕是空表）
+        # 才回空 dict 進入白名單模式。兩者語義不同，不能混為一談。
+        try:
+            raw = grants_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        try:
+            return normalize_grants(json.loads(raw))
+        except ValueError:
+            return None
+
+    def _save_grants(data: dict) -> dict[str, set[str]]:
+        normalized = normalize_grants(data)
+        grants_path.parent.mkdir(parents=True, exist_ok=True)
+        grants_path.write_text(
+            json.dumps({key: sorted(value) for key, value in normalized.items()},
+                       ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        return normalized
+
+    def _scope_args(identity: Identity) -> tuple[object | None, dict | None]:
+        """回傳 (viewer, grants)；case_scope 未啟用時皆 None（舊行為）。"""
+        if not runtime.case_scope:
+            return None, None
+        return identity, _load_grants()
 
     def _reviewer_account(reviewer_id: str) -> dict:
         """P1-04：指派前對 auth 校驗——賬號須存在、為 reviewer 角色且啓用中。"""
@@ -957,6 +993,12 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     @api.exception_handler(MissingNotification)
     async def notification_missing(_request, exc):
         # 未知通知編號是「找不到」而非輸入錯誤：不可落到 ValueError 的 422。
+        return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @api.exception_handler(CaseNotVisible)
+    async def case_not_visible(_request, exc):
+        # 個案存在但無權查看：與不存在同樣回 404，避免枚舉。
+        return JSONResponse({"detail": "找不到申請個案。"}, status_code=404)
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
     @api.exception_handler(Forbidden)
@@ -1206,28 +1248,35 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     def cases(limit: int | None = None, offset: int = 0,
               identity: Identity = Depends(_require_identity)):
         # 不帶分頁參數 → 舊形狀（純陣列，相容既有前端）；帶 limit → 分頁對象。
-        # P0-03：評審角色只回傳本人被指派且未迴避的個案（total 同步縮小）。
-        # 規格 §5.2：非 admin／audit 只回成員計劃的個案（admin／audit 不受限，
-        # 已移除計劃的歷史個案仍可查閱與導出）。
+        # 過濾三件套：計劃級（plan_ids，規格 §5.2）＋ 個案指派（P0-03，評審只見
+        # 已指派未迴避）＋ 個案級白名單（case_scope 開啟時的 viewer/grants）。
         plan_ids = (None if identity.role in ("admin", "audit")
                     else access.visible_plans(identity))
+        viewer, grants = _scope_args(identity)
         result = workspace.list(
             limit=limit, offset=offset, plan_ids=plan_ids,
-            reviewer_id=identity.account_id if identity.role == "reviewer" else None)
+            reviewer_id=identity.account_id if identity.role == "reviewer" else None,
+            viewer=viewer, grants=grants)
         if identity.role == "reviewer":
-            # P1-04 盲評：簽發前列表隱去加權總分；簽發後（approved/declined）解除，
-            # 與個案詳情、評審包的解盲時點一致。
+            # 真盲評：列表對評審代號化申請人、遮蔽標題身份詞並隱去加權總分；
+            # 簽發後（approved/declined）解盲——與個案詳情、評審包的解盲時點一致。
+            from kkg.blind import blind_list_item
             released = {"approved", "declined"}
-            items = [item if item.get("status") in released else
-                     {key: value for key, value in item.items() if key != "weighted_total"}
-                     for item in result["items"]]
-            result = {**result, "items": items}
+            result = {**result,
+                      "items": [item if item.get("status") in released
+                                else blind_list_item(item, identity)
+                                for item in result["items"]]}
         return result["items"] if limit is None else result
 
     @api.get("/api/cases/{case_id}")
     def case(request: Request, case_id: str,
              identity: Identity = Depends(_case_plan_guard(read=True))):
-        detail = workspace.get(case_id)[0]
+        viewer, grants = _scope_args(identity)
+        # 帶 viewer 取個案：白名單/指派模式不可見時先回 404（CaseNotVisible），
+        # 之後的指派閘（403）只對「可見但未指派」生效——兩個拒絕原因不混淆。
+        detail = workspace.get(case_id, viewer=viewer, grants=grants)[0]
+        # P0-03 指派閘（讀）恆開：評審只可查閱已指派且未迴避的個案；經辦/主管/
+        # 財務/admin 屬機構內部職責不受此限。未指派者即使可見也不泄露內容。
         _require_case_access(detail, identity, request)
         return _blind(detail, identity)
 
@@ -1274,29 +1323,36 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         raw_revision = options["revision"]
         if not isinstance(raw_revision, str) or not raw_revision.isdecimal() or len(raw_revision) > 12:
             raise ValueError("缺少有效的個案版本。")
+        viewer, grants = _scope_args(identity)
         return await run_in_threadpool(workspace.amend, case_id, int(raw_revision),
-                                       identity.display_name, metadata, files, options["removed"])
+                                       identity.display_name, metadata, files, options["removed"],
+                                       viewer=viewer, grants=grants)
 
     @api.put("/api/cases/{case_id}/scores")
     def score(case_id: str, data: ScoresInput, request: Request,
-              identity: Identity = Depends(_case_plan_guard(*ROLE_SCORES))):
-        # 計劃級授權由依賴完成（授權先於正文驗證）。指派閘在所有模式一致：
-        # 批量通道同樣要求本案指派（admin 例外），避免非遠端部署以批量覆寫
-        # 繞過評審獨立性；遠端模式仍只接受本人單行 upsert。
-        _require_case_access(workspace.get(case_id)[0], identity, request)
-        # 遠端部署：評審身份必須綁定服務端登入帳號，忽略前端自填姓名/ID，
-        # 同一帳號不得重複提交多份評分。本機演示模式保留舊行為以便重現示範。
-        # P1-04：本端點為批量通道（本機演示/管理員更正用）；評審工作流請走下方 POST 身份綁定端點。
-        remote = api.state.runtime.remote_access
-        if remote and identity.role != "admin":
-            # 遠端模式的評審不可用批量覆寫通道：否則可整批覆寫他人評分，繞過
-            # 「已指派／已申報／未迴避」三閘。一律改走身份綁定的單行 upsert。
+              identity: Identity = Depends(_case_plan_guard(*ROLE_SCORES, "operator"))):
+        # 計劃級授權由依賴完成（授權先於正文驗證；評審＝工作流、operator/admin＝更正）。
+        # 指派閘（寫）恆開：評審寫任何評分都須先被指派且未迴避；帶 viewer 取個案
+        # 令白名單不可見時先回 404（與讀路徑一致），可見但未指派才回 403。
+        viewer0, grants0 = _scope_args(identity)
+        _require_case_access(workspace.get(case_id, viewer=viewer0, grants=grants0)[0],
+                             identity, request)
+        # 繞過防護：嚴格身份模式下評審不可用批量覆寫通道——否則可整批覆寫他人
+        # 評分，繞過「已指派／已申報／未迴避」三閘；已指派者改走身份綁定的單行
+        # upsert（未指派已被上方指派閘以 403 拒絕）。
+        remote = api.state.runtime.strict_identity
+        if remote and identity.role == "reviewer":
             if len(data.scores) != 1:
-                raise ValueError("遠端模式每次只可提交本人一份評分。")
+                raise ValueError("嚴格身份模式每次只可提交本人一份評分。")
             row = data.scores[0]
+            viewer, grants = _scope_args(identity)
             return _blind(workspace.score_own(case_id, data.revision, identity.account_id,
-                                              identity.display_name, row.criteria, row.comment),
-                          identity)
+                                              identity.display_name, row.criteria, row.comment,
+                                              viewer=viewer, grants=grants), identity)
+        if remote and identity.role not in ("operator", "admin"):
+            raise Forbidden("批量評分通道在嚴格身份模式僅供經辦或管理員更正使用。")
+        # 嚴格模式：評審身份必須綁定服務端登入帳號，忽略前端自填姓名/ID；
+        # 本機演示模式保留舊行為以便重現示範。
         rows: list[ReviewScore] = []
         for row in data.scores:
             payload = row.model_dump()
@@ -1304,7 +1360,9 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
             payload["reviewer_id"] = (identity.account_id if remote else
                                       (row.reviewer_id or identity_key(row.reviewer)))
             rows.append(ReviewScore(**payload))
-        detail = workspace.score(case_id, data.revision, rows, identity.display_name)
+        viewer, grants = _scope_args(identity)
+        detail = workspace.score(case_id, data.revision, rows, identity.display_name,
+                                 viewer=viewer, grants=grants)
         # 本機演示模式保留批量通道（既有測試與示範依賴），但回應仍走盲評投影，
         # 避免評審藉回應看到他人評分與加權總分（寫入通道的讀取外洩）。
         return _blind(detail, identity)
@@ -1314,8 +1372,10 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                   identity: Identity = Depends(_case_plan_guard(*ROLE_SCORES))):
         # P1-04：評審本人獨立提交——服務端強制評委名/賬號綁定，按 reviewer_id upsert；
         # 須先獲指派並完成利益申報，申報衝突迴避者拒收。
+        viewer, grants = _scope_args(identity)
         return _blind(workspace.score_own(case_id, data.revision, identity.account_id,
-                                          identity.display_name, data.criteria, data.comment), identity)
+                                          identity.display_name, data.criteria, data.comment,
+                                          viewer=viewer, grants=grants), identity)
 
     @api.post("/api/cases/{case_id}/assignments")
     def assign(case_id: str, data: AssignInput,
@@ -1323,14 +1383,18 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         # 指派是該個案計劃的經辦職責；被指派的評審仍須是該計劃成員才讀得到個案
         # （計劃閘與個案指派閘是兩道獨立的閘，指派本身不會授予計劃訪問權）。
         account = _reviewer_account(data.reviewer_id)
+        viewer, grants = _scope_args(identity)
         return workspace.assign(case_id, data.revision, identity.display_name,
-                                account["id"], account["display_name"])
+                                account["id"], account["display_name"],
+                                viewer=viewer, grants=grants)
 
     @api.post("/api/cases/{case_id}/conflict")
     def declare_conflict(case_id: str, data: ConflictInput,
                          identity: Identity = Depends(_case_plan_guard(*ROLE_SCORES))):
+        viewer, grants = _scope_args(identity)
         return _blind(workspace.declare(case_id, data.revision, identity.account_id,
-                                        identity.display_name, data.has_conflict, data.note), identity)
+                                        identity.display_name, data.has_conflict, data.note,
+                                        viewer=viewer, grants=grants), identity)
 
     @api.get("/api/reviewers")
     def reviewers(request: Request, identity: Identity = Depends(_require_identity)):
@@ -1346,27 +1410,38 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                 if row["role"] == "reviewer" and not row["disabled"]]
 
     @api.post("/api/cases/{case_id}/resolution")
-    def resolve(case_id: str, data: ResolutionInput,
+    def resolve(case_id: str, data: ResolutionInput, request: Request,
                 identity: Identity = Depends(_case_plan_guard(*ROLE_RESOLVE))):
-        return workspace.resolve(case_id, data.revision, identity.display_name, data.reason)
+        viewer, grants = _scope_args(identity)
+        return workspace.resolve(case_id, data.revision, identity.display_name, data.reason,
+                                 viewer=viewer, grants=grants)
 
     @api.post("/api/cases/{case_id}/decision")
-    def sign(case_id: str, data: DecisionInput,
+    def sign(case_id: str, data: DecisionInput, request: Request,
              identity: Identity = Depends(_case_plan_guard(*ROLE_SIGN))):
-        return workspace.sign(case_id, data.revision, identity.display_name, data.reason, data.outcome)
+        viewer, grants = _scope_args(identity)
+        return workspace.sign(case_id, data.revision, identity.display_name, data.reason, data.outcome,
+                              viewer=viewer, grants=grants)
 
     @api.put("/api/cases/{case_id}/project")
-    def project(case_id: str, data: ProjectInput,
+    def project(case_id: str, data: ProjectInput, request: Request,
                 identity: Identity = Depends(_case_plan_guard(*ROLE_PROJECT))):
+        viewer, grants = _scope_args(identity)
         return workspace.track(case_id, data.revision, identity.display_name,
-                               data.model_dump(exclude={"revision", "actor"}))
+                               data.model_dump(exclude={"revision", "actor"}),
+                               viewer=viewer, grants=grants)
 
     @api.get("/api/cases/{case_id}/pack")
     def pack(request: Request, case_id: str,
              identity: Identity = Depends(_case_plan_guard(read=True))):
-        detail, app = workspace.get(case_id)
-        _require_case_access(detail, identity, request)  # P0-03：未指派／已迴避者不可取得評審包
-        detail = _blind(detail, identity)  # P1-04：評審導出的評審包同樣盲評
+        viewer, grants = _scope_args(identity)
+        raw_detail, app = workspace.get(case_id, viewer=viewer, grants=grants)
+        # P0-03 指派閘（讀）恆開：未指派／已迴避者不可取得評審包。
+        _require_case_access(raw_detail, identity, request)
+        detail = _blind(raw_detail, identity)  # P1-04：評審導出的評審包同樣盲評
+        # 修復：評審包由 Application 物件另起一份生成，須用原始細節同步盲評，
+        # 否則機構名／團隊成員會在 summary/one_pager 重現，繞過 detail 的盲評。
+        app = _blind_app(app, raw_detail, identity)
         # 計劃定義優先序：簽發時快照（版本鎖定）→ 收件時快照 → 當前配置。
         # 避免同名計劃改版後出現「舊結果配新維度」的歷史包。
         decision = detail["decision"] or {}
@@ -1417,14 +1492,20 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         """
         # 範圍檢查先於狀態檢查：無計劃讀取權者一律 403。
         _require_plan(identity, workspace.case_program(case_id), request=request, read=True)
-        _require_case_access(workspace.get(case_id)[0], identity, request)  # P0-03：個案級授權
+        viewer, grants = _scope_args(identity)
+        raw_detail, _ = workspace.get(case_id, viewer=viewer, grants=grants)
+        # P0-03 指派閘（讀）恆開：未指派評審不可讀可追溯物料。
+        _require_case_access(raw_detail, identity, request)
         # P1-04：評審角色在簽發前只以本人評分行作確定性評分樣本，避免繞過盲評。
-        return workspace.traceability(
+        result = workspace.traceability(
             case_id, reviewer_id=identity.account_id if identity.role == "reviewer" else None)
+        from kkg.blind import blind_traceability
+        return blind_traceability(result, identity, raw_detail)
 
     @api.get("/api/cases/{case_id}/report", response_class=PlainTextResponse)
     def report(request: Request, case_id: str, identity: Identity = Depends(_require_identity)):
-        detail, app = workspace.get(case_id)
+        viewer, grants = _scope_args(identity)
+        detail, app = workspace.get(case_id, viewer=viewer, grants=grants)
         _require_plan(identity, detail["program_id"], request=request, read=True)
         _require_case_access(detail, identity, request)  # P0-03：評審不可越權讀取管理報告
         if detail["assessment"]["status"] != "approved":
@@ -1880,16 +1961,23 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         """當前身份：認證方式與計劃成員角色（供前端顯示與計劃過濾）。
 
         ``plan_roles`` 只回「已配置計劃 × 白名單角色」的成員身份；成員表的髒資料
-        （例如直接寫入的 ``admin``）不會被當成授權或顯示成角色。
+        （例如直接寫入的 ``admin``）不會被當成授權或顯示成角色。``case_scope``
+        只回開關狀態，不回個案總數或任何存在性資訊，避免枚舉。
         """
         memberships = auth_store.plan_roles(identity.account_id)
         plan_roles = {plan_id: role for plan_id, role in sorted(memberships.items())
                       if plan_id in workspace.programs and role in PLAN_ROLES}
+        authorization = request.headers.get("authorization") or ""
+        header_method = "bearer" if authorization.lower().startswith("bearer ") else "basic"
         return {"account_id": identity.account_id,
                 "display_name": identity.display_name,
                 "role": identity.role,
-                "auth_kind": getattr(request.state, "auth_kind", "basic"),
-                "plan_roles": plan_roles}
+                "auth_kind": getattr(request.state, "auth_kind", header_method),
+                "plan_roles": plan_roles,
+                "auth_method": header_method,
+                "demo_mode": not api.state.runtime.strict_identity,
+                "identity_enforced": api.state.runtime.strict_identity,
+                "case_scope": api.state.runtime.case_scope}
 
     @api.post("/api/auth/login")
     def login(request: Request, data: LoginInput):
@@ -1915,8 +2003,26 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                                  subject=identity.account_id, detail="via=local"):
             raise HTTPException(503, "登入記錄失敗，請稍後再試。")
         token = auth_store.create_session(identity)
+        from kkg.auth import SESSION_TTL_HOURS
         return {"token": token, "account_id": identity.account_id,
-                "display_name": identity.display_name, "role": identity.role}
+                "display_name": identity.display_name, "role": identity.role,
+                "expires_in_hours": SESSION_TTL_HOURS}
+
+    @api.post("/api/auth/logout")
+    def logout(request: Request, identity: Identity = Depends(_require_identity)):
+        """登出：撤銷當前 Bearer 會話，使其即時失效（Basic 無服務端會話可撤）。
+
+        前端持 token 登出後須自行清除本機存儲；此端點只保證服務端 token 失效。
+        以 Basic 登入時回 ``session_revoked=False``，提示呼叫方改用 Bearer 登入
+        才能享有可登出的會話。
+        """
+        authorization = request.headers.get("authorization") or ""
+        if authorization.lower().startswith("bearer "):
+            token = authorization.split(" ", 1)[1].strip()
+            revoked = auth_store.revoke_session(token)
+            return {"session_revoked": revoked, "auth_method": "bearer"}
+        return {"session_revoked": False, "auth_method": "basic",
+                "note": "Basic 憑據由瀏覽器快取，服務端無會話可撤；請關閉瀏覽器或改用 Bearer 登入。"}
 
     @api.get("/api/auth/accounts")
     def auth_accounts(request: Request, identity: Identity = Depends(_require_identity)):
@@ -1927,6 +2033,27 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                               detail="reason=accounts_requires_admin")
             raise Forbidden("僅管理員可查看賬戶清單。")
         return auth_store.list_accounts()
+
+    @api.get("/api/access/grants")
+    def access_grants(identity: Identity = Depends(_require_identity)):
+        """P0-02/03 骨架：讀取個案級授權表（僅管理員）。"""
+        if identity.role != "admin":
+            raise Forbidden("僅管理員可查看個案授權表。")
+        current = _load_grants() or {}
+        return {"enabled": runtime.case_scope,
+                "mode": "whitelist" if current else "assignment-or-unset",
+                "grants": {key: sorted(value) for key, value in current.items()}}
+
+    @api.put("/api/access/grants")
+    def access_grants_update(data: dict, identity: Identity = Depends(_require_identity)):
+        """管理員設定 ``{帳號: [個案 ID, ...]}``；須同時啟用 GRANTFLOW_CASE_SCOPE 才生效。"""
+        if identity.role != "admin":
+            raise Forbidden("僅管理員可設定個案授權表。")
+        saved = _save_grants(data.get("grants", data))
+        return {"enabled": runtime.case_scope,
+                "grants": {key: sorted(value) for key, value in saved.items()},
+                "note": "授權表已保存；須以 GRANTFLOW_CASE_SCOPE=1 啟動才會過濾。"
+                        if not runtime.case_scope else "授權表已保存並生效。"}
 
     @api.post("/api/auth/disable")
     def auth_disable(request: Request, data: DisableInput,
@@ -1956,11 +2083,18 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
+    from dataclasses import replace
 
     runtime: RuntimeConfig = app.state.runtime
     parser = argparse.ArgumentParser(description="啓動 GrantFlow 工作台")
     parser.add_argument("--host", default=runtime.host, help="監聽地址；容器部署用 0.0.0.0")
     parser.add_argument("--port", type=int, default=runtime.port)
     args = parser.parse_args()
+    # --host 覆蓋監聽地址時必須同步重建 runtime：否則模組導入時按 loopback
+    # 構造的 strict_identity 仍為 False，導致演示弱口令賬號未停用、批量評分
+    # 仍走本機寬鬆分支，形成「對外監聽但身份綁定缺席」的漏洞。
+    if args.host != runtime.host:
+        runtime = replace(runtime, host=args.host)
+        app = create_app(runtime=runtime)
     uvicorn.run(app, host=args.host, port=args.port,
                 proxy_headers=runtime.trust_proxy, timeout_keep_alive=5)
