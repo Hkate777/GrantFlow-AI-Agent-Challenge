@@ -247,7 +247,15 @@ function readRoute() {
 async function api(path, options = {}) {
   let response;
   try {
-    response = await fetch(path, { ...options, headers: { Accept: "application/json", ...options.headers } });
+    // CSRF 雙提交：Cookie 會話的所有變更請求都必須帶 X-CSRF-Token（規格 §4.2、§10）。
+    // Basic/Bearer 請求帶了也不會被拒；沒有 Cookie（純 Basic 示範）時留空即可。
+    const method = (options.method || "GET").toUpperCase();
+    const headers = { Accept: "application/json", ...options.headers };
+    if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+      const csrf = readCookie("grantflow_csrf");
+      if (csrf) headers["X-CSRF-Token"] = csrf;
+    }
+    response = await fetch(path, { ...options, headers });
   } catch {
     throw new Error("無法連接本機伺服器。請確認程式正在執行後重試。");
   }
