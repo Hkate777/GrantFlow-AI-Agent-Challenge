@@ -281,3 +281,86 @@ fieldset > legend { padding: 0 4px; font-size: 0.875rem; font-weight: 660; }
 @media (prefers-color-scheme: dark) {
   .login-card { background: #1d2b28; color: #eef3f1; }
 }
+
+/* ---------- 升級：指標卡、流程進度、核查發現、演示提示 ---------- */
+.metric-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.metric { display: grid; gap: 2px; padding: 13px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.metric-value { font-size: 1.6rem; font-weight: 720; line-height: 1.2; }
+.metric-label { color: var(--muted); font-size: 0.8125rem; }
+.metric.warning { border-color: #ebd9b2; background: var(--warning-wash); }
+.metric.info { border-color: #d5e2eb; background: var(--info-wash); }
+
+.stage-bar { display: flex; flex-wrap: wrap; gap: 8px 0; flex-basis: 100%; margin: 0; padding: 11px 0 2px; border-top: 1px solid var(--line); list-style: none; }
+.stage { display: flex; align-items: center; gap: 7px; flex: 1 1 auto; min-width: 104px; color: var(--muted); font-size: 0.8125rem; }
+.stage-dot { display: grid; place-items: center; flex: none; width: 22px; height: 22px; border: 1px solid var(--line); border-radius: 50%; background: var(--surface); font-size: 0.75rem; font-weight: 700; }
+.stage.done { color: var(--accent-hover); }
+.stage.done .stage-dot { border-color: var(--accent); background: var(--accent-wash); color: var(--accent-hover); }
+.stage.current { color: var(--ink); font-weight: 700; }
+.stage.current .stage-dot { border-color: var(--accent); background: var(--accent); color: #fff; }
+.stage + .stage::before { content: ""; flex: 1 1 12px; height: 1px; margin-right: 7px; background: var(--line); }
+
+.finding-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.finding { padding: 10px 12px; border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 8px; background: var(--surface); }
+.finding.warning { border-left-color: var(--warning); }
+.finding.error { border-left-color: var(--error); }
+.finding.info { border-left-color: var(--info); }
+.finding-head { display: flex; align-items: flex-start; gap: 8px; }
+.finding-message { font-size: 0.9375rem; line-height: 1.45; }
+.finding-meta { margin-top: 4px; color: var(--muted); font-size: 0.8125rem; overflow-wrap: anywhere; }
+.finding-flag { display: inline-block; margin-top: 6px; padding: 1px 7px; border: 1px solid #ebd9b2; border-radius: 5px; background: var(--warning-wash); color: var(--warning); font-size: 0.75rem; font-weight: 670; }
+
+.demo-banner { border: 1px solid #ebd9b2; border-radius: var(--control); background: var(--warning-wash); color: var(--warning); font-size: 0.8125rem; }
+.demo-banner summary { display: flex; align-items: center; gap: 8px; padding: 7px 11px; cursor: pointer; font-weight: 670; }
+.demo-banner p { padding: 0 11px 9px; }
+
+@media (max-width: 920px) {
+  .metric-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 450px) {
+  .metric-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---------- 系統管理頁 ---------- */
+.grant-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr) auto; gap: 12px; align-items: end; padding-top: 14px; border-top: 1px solid var(--line); }
+.grant-row:first-child { padding-top: 0; border-top: 0; }
+.chip-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 38px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--wash); }
+.chip .button { min-height: 28px; padding: 2px 7px; font-size: 0.8125rem; }
+@media (max-width: 720px) {
+  .grant-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---------- 精修：層級、表格、指標、得分率條、空態 ---------- */
+:root {
+  --shadow-card: 0 1px 2px rgba(20, 46, 42, 0.06), 0 1px 1px rgba(20, 46, 42, 0.04);
+  --line-soft: #e3eae5;
+}
+
+.panel, .register, .case-statusbar, .metric, .finding { box-shadow: var(--shadow-card); }
+.panel, .register, .case-statusbar { border-color: var(--line-soft); }
+
+.data-table thead th { letter-spacing: 0.02em; }
+.data-table tbody tr:hover { background: #f6f9f5; }
+.data-table th.number, .data-table td.number,
+.data-table th.numeric, .data-table td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.data-table td.bar { min-width: 136px; }
+
+.metric { position: relative; padding-left: 20px; }
+.metric::before { content: ""; position: absolute; top: 12px; bottom: 12px; left: 0; width: 3px; border-radius: 0 3px 3px 0; background: var(--line); }
+.metric.warning::before { background: var(--warning); }
+.metric.info::before { background: var(--info); }
+.metric.zero .metric-value { color: var(--muted); }
+.metric-value { font-variant-numeric: tabular-nums; }
+
+.bar { display: flex; align-items: center; gap: 9px; }
+.bar-track { flex: 1 1 auto; min-width: 64px; height: 6px; border-radius: 999px; background: var(--wash); overflow: hidden; }
+.bar-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.bar-fill.warning { background: var(--warning); }
+.bar-value { flex: none; min-width: 3.4em; text-align: right; color: var(--muted); font-size: 0.8125rem; }
+.score-gauge { margin: 2px 0 14px; }
+.score-gauge .bar-track { height: 8px; }
+.score-gauge .bar-value { color: var(--ink); font-size: 0.9375rem; font-weight: 690; }
+
+.empty-block { display: grid; justify-items: center; gap: 6px; padding: 22px 12px 18px; text-align: center; }
+.empty-block .empty-icon { width: 38px; height: 38px; margin-bottom: 2px; }
+.empty-block p { max-width: 46ch; margin: 0; }

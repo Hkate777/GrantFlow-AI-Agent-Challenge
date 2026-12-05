@@ -16,6 +16,11 @@ const icons = {
   briefcase: "M3 8h18v12H3V8Zm6 0V4h6v4M3 13h18m-9-1v3",
   download: "M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4",
   reload: "M20 7v5h-5M4 17v-5h5m11-2a8 8 0 0 0-14-4m-2 8a8 8 0 0 0 14 4",
+  users: "M4 19v-1a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v1M10 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm10 9v-1a4 4 0 0 0-3-3.87M15.5 4.2a3 3 0 0 1 0 5.6",
+  user: "M5 19v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z",
+  eye: "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Zm9.5 2.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z",
+  shield: "M12 3.5 5 6v5.5c0 4 2.8 7.4 7 9 4.2-1.6 7-5 7-9V6l-7-2.5Zm-2.6 8.4 2 2 3.4-4",
+  trash: "M5 7h14M10 7V5h4v2m-5.5 0 .8 12h5.4l.8-12",
 };
 
 const statuses = {
@@ -49,6 +54,17 @@ const tabs = {
   audit: "操作紀錄",
 };
 
+// 系統管理頁：服務端為硬閘（_require_admin／_require_audit_reader），這裡只做入口顯隱，避免一按即 403。
+const planRoleChoices = [
+  ["operator", "經辦"], ["reviewer", "評審"], ["approver", "主管"], ["finance", "財務"],
+];
+const adminPages = [
+  { key: "members", label: "計劃成員", icon: "users", title: "計劃成員與授權", allowed: () => roleIs("admin") },
+  { key: "accounts", label: "賬號管理", icon: "user", title: "賬號管理", allowed: () => roleIs("admin") },
+  { key: "grants", label: "個案可見性", icon: "eye", title: "個案可見性白名單", allowed: () => roleIs("admin") },
+  { key: "audit", label: "審計鏈", icon: "shield", title: "審計鏈", allowed: () => roleIs("admin", "audit") },
+];
+
 const channelLabels = { web: "網上表單", email: "電郵", mail: "電郵", demo: "示範" };
 const findingLabels = {
   missing: "欠缺資料", duplicate: "疑似重複", format: "格式問題",
@@ -76,7 +92,7 @@ const state = {
   route: null, activeCase: null, caseRequest: 0, registryRequest: 0,
   queue: "all", programFilter: "", statusFilter: "", query: "", rulesOpen: false,
   tab: "overview", editor: null, keepNotice: false, conflictHasConflict: false,
-  oidcKnown: null, redirecting: false,
+  oidcKnown: null, redirecting: false, adminPlan: "",
 };
 
 const content = document.querySelector("#workspace");
@@ -240,6 +256,7 @@ function safeDecode(text) {
 function readRoute() {
   const [view, key] = location.hash.slice(2).split("/");
   if (view === "case" && key) return { view, id: safeDecode(key) };
+  if (view === "admin") return { view, page: adminPages.some((page) => page.key === key) ? key : "members" };
   if (view === "new" || view === "mail" || view === "notices") return { view };
   return { view: "list", queue: queues.some((queue) => queue.key === key) ? key : "all" };
 }
@@ -352,6 +369,12 @@ function renderRail() {
     if (state.route?.view === "notices") noticeLink.setAttribute("aria-current", "page");
     nodes.push(el("span", "rail-label", "營運"), noticeLink);
   }
+  const adminLinks = adminPages.filter((page) => page.allowed()).map((page) => {
+    const anchor = link(page.label, `#/admin/${page.key}`, "rail-link", page.icon);
+    if (state.route?.view === "admin" && state.route.page === page.key) anchor.setAttribute("aria-current", "page");
+    return anchor;
+  });
+  if (adminLinks.length) nodes.push(el("span", "rail-label", "系統管理"), ...adminLinks);
   rail.replaceChildren(...nodes);
   rail.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
@@ -371,6 +394,13 @@ function renderBreadcrumbs() {
     breadcrumbs.replaceChildren(home, icon("right"), page);
     return;
   }
+  if (view === "admin") {
+    const page = adminPages.find((item) => item.key === state.route.page);
+    const current = el("span", "", page?.title || "系統管理");
+    current.setAttribute("aria-current", "page");
+    breadcrumbs.replaceChildren(home, icon("right"), current);
+    return;
+  }
   const label = view === "case" ? state.activeCase?.app_id || "個案資料" : view === "new" ? "新增申請" : "匯入電郵";
   const current = el("span", "", label);
   current.setAttribute("aria-current", "page");
@@ -381,9 +411,71 @@ function viewTitle(title, detail = null, actions = null) {
   return el("header", "page-heading", el("div", "", el("h1", "", title), detail ? el("p", "lead", detail) : null), actions);
 }
 
+// 流程进度：让「整体流程自动化程度」一眼可见（收件→审查→评审→签发→通知→跟进）。
+const STAGE_STEPS = [
+  ["收件", null],
+  ["審查", ["needs_materials", "needs_compliance", "needs_review"]],
+  ["評審", ["pending_assignment", "pending_scores", "invalid_scores", "insufficient_reviews", "pending_deliberation"]],
+  ["簽發", ["awaiting_decision"]],
+  ["通知", ["approved", "declined"]],
+  ["跟進", []],
+];
+
+function stageBar(status) {
+  const index = Math.max(0, STAGE_STEPS.findIndex(([, statuses]) => statuses && statuses.includes(status)));
+  const steps = STAGE_STEPS.map(([label], position) => el("li", `stage ${position < index ? "done" : position === index ? "current" : "todo"}`,
+    el("span", "stage-dot", position < index ? "✓" : String(position + 1)), el("span", "stage-label", label)));
+  const bar = el("ol", "stage-bar", ...steps);
+  bar.setAttribute("aria-label", "流程進度");
+  return bar;
+}
+
+function metricCards(records) {
+  const count = (statuses) => records.filter((record) => statuses.includes(record.status)).length;
+  return metricTiles([
+    ["全部個案", records.length, ""],
+    ["待人工覆核", count(["needs_review", "needs_compliance"]), "warning"],
+    ["待簽發", count(["awaiting_decision"]), "info"],
+    ["待補件", count(["needs_materials"]), "warning"],
+  ]);
+}
+
+function cleanTodo(item) {
+  return String(item ?? "").replace(/^\[[^\]]+\]\s*/, "");
+}
+
+function demoBanner() {
+  return el("details", "demo-banner",
+    el("summary", "", "本機演示模式", el("span", "hint", "弱口令賬號與批量評分便捷通道已開啟，禁止用於真實評審")),
+    el("p", "block-text", "要啟用身份綁定，請以 GRANTFLOW_ENFORCE_IDENTITY=1 啟動。"));
+}
+
+// ---------- 精修：得分率條、統一空態、指標卡 ----------
+function ratioBar(value, max, tone = "", label = null) {
+  const ratio = max > 0 ? Math.min(1, Math.max(0, value / max)) : 0;
+  const fill = el("span", `bar-fill ${tone}`);
+  fill.style.width = `${(ratio * 100).toFixed(1)}%`;
+  const track = el("span", "bar-track", fill);
+  track.setAttribute("role", "img");
+  track.setAttribute("aria-label", `${numberText(value)} / ${numberText(max)}`);
+  return el("span", "bar", track, el("span", "bar-value number", label ?? `${Math.round(ratio * 100)}%`));
+}
+
+function emptyBlock(text, hint = null, glyph = "tray") {
+  return el("div", "empty-block", el("span", "empty-icon", icon(glyph)), el("p", "muted", text),
+    hint ? el("p", "hint", hint) : null);
+}
+
+function metricTiles(items) {
+  return el("div", "metric-row", ...items.map(([label, value, tone]) =>
+    el("div", `metric ${tone || ""} ${value === 0 ? "zero" : ""}`.trim(),
+      el("span", "metric-value number", valueText(value)), el("span", "metric-label", label))));
+}
+
 function show(...nodes) {
   content.setAttribute("aria-busy", "false");
-  content.replaceChildren(...nodes);
+  // replaceChildren 会把 null/undefined 字符串化成 "null"：先过滤，避免画面出现字面量。
+  content.replaceChildren(...nodes.filter((node) => node !== null && node !== undefined));
 }
 
 function selectControl(choices, value, label) {
@@ -508,7 +600,7 @@ function renderRegister() {
   registerRows(rows, count);
   const program = programFor(state.programFilter) || (state.programs.length === 1 ? state.programs[0] : null);
   const title = queues.find((queue) => queue.key === state.queue).label;
-  show(viewTitle(state.queue === "all" ? "申請個案" : title), program ? programBanner(program) : null, register);
+  show(viewTitle(state.queue === "all" ? "申請個案" : title), program ? programBanner(program) : null, metricCards(state.cases), register);
 }
 
 async function reloadRegistry(control = null) {
@@ -584,18 +676,22 @@ function filesPanel(record) {
   const rows = (record.documents || []).map((file) => el("div", "", el("div", "line-title", el("strong", "", file.name),
     file.error ? badge("讀取失敗", "error") : null),
     el("p", "line-detail block-text", [file.doc_type, file.error].filter(Boolean).join(" · "))));
-  return panel("附件", rows.length ? list(rows, "line-list") : el("p", "muted", "未有附件。"));
+  return panel("附件", rows.length ? list(rows, "line-list") : emptyBlock("未有附件。", "在「個案資料」按「補件或修訂」即可上傳檔案。", "tray"));
 }
 
 function findingsPanel(record) {
-  const rows = (record.findings || []).map((finding) => {
+  const findings = record.findings || [];
+  const humanCount = findings.filter((finding) => finding.needs_human).length;
+  const rows = findings.map((finding) => {
     const [severity, tone] = severityLabels[finding.severity] || [valueText(finding.severity), ""];
-    return el("div", "", el("div", "line-title", badge(severity, tone), badge(findingLabels[finding.finding_type] || finding.finding_type || "核查"),
-      finding.needs_human ? badge("需人工覆核", "warning") : null),
-    el("p", "block-text", finding.message),
-    finding.source || finding.detail ? el("p", "line-detail block-text", [finding.source, finding.detail].filter(Boolean).join(" · ")) : null);
+    const meta = [findingLabels[finding.finding_type] || finding.finding_type, finding.source, finding.detail].filter(Boolean).join(" · ");
+    return el("li", `finding ${tone}`,
+      el("div", "finding-head", badge(severity, tone), el("strong", "finding-message", finding.message)),
+      meta ? el("p", "finding-meta", meta) : null,
+      finding.needs_human ? el("span", "finding-flag", "需人工覆核") : null);
   });
-  return panel("核查發現", rows.length ? list(rows, "line-list") : el("p", "muted", "未有核查發現。"));
+  return panel(`核查發現（${findings.length}）`, rows.length ? list(rows, "finding-list") : emptyBlock("未有核查發現。", "規則引擎未在此個案產生任何核查發現。", "shield"),
+    humanCount ? badge(`需人工覆核 ${humanCount} 項`, "warning") : null);
 }
 
 function evidencePanel(record, program) {
@@ -632,7 +728,7 @@ function overviewView(record, program) {
 
 function scoreGrid(record, program) {
   const scores = record.scores || [];
-  if (!scores.length) return el("p", "muted", "尚未登記評分。");
+  if (!scores.length) return emptyBlock("尚未登記評分。", "評審提交評分後會顯示於此。", "review");
   const names = [...new Set([...(program?.criteria || []).map((criterion) => criterion.name),
     ...scores.flatMap((score) => Object.keys(score.criteria || {}))])];
   const columns = [["評審人", ""], ...names.map((name) => [name, "number"])];
@@ -663,7 +759,7 @@ function assignmentRows(record) {
     timeText(row.assigned_at), valueText(row.note),
   ]);
   return rows.length ? table([["評審", ""], ["狀態", ""], ["指派時間（香港）", "number"], ["申報說明", ""]], rows)
-    : el("p", "muted", "尚未指派評審。");
+    : emptyBlock("尚未指派評審。", "指派後評審才能看到此個案並提交評分；未指派或已迴避者一律讀不到個案內容。", "users");
 }
 
 function assignmentsPanel(record) {
@@ -819,12 +915,15 @@ async function reviewView(record, program) {
   const canDecide = assessment.approval_allowed || assessment.decline_allowed;
   if (!final && canDecide && canSignDecision() && state.editor !== "decision") actionGroup.append(button("作出批核", () => openEditor("review", "decision"), "primary"));
   const totals = [["加權總分（滿分 100）", numberText(assessment.weighted_total)], ["評分差距", numberText(assessment.spread)]];
+  const weighted = typeof assessment.weighted_total === "number" ? assessment.weighted_total : null;
+  const gauge = weighted === null ? null
+    : el("div", "score-gauge", ratioBar(weighted, 100, "", numberText(weighted)));
   const notes = [
     ["待辦事項", assessment.todos], ["評分提示", assessment.flags], ["評分問題", assessment.validation_errors],
-  ].filter(([, items]) => items?.length).map(([label, items]) => el("div", "review-note", el("h3", "", label), list(items)));
+  ].filter(([, items]) => items?.length).map(([label, items]) => el("div", "review-note", el("h3", "", label), list(items.map(cleanTodo))));
   if (assessment.comments?.length) notes.push(el("div", "review-note", el("h3", "", "評審意見"), list(assessment.comments.map((entry) =>
     el("div", "", el("strong", "", valueText(entry.reviewer)), el("p", "block-text", valueText(entry.comment)))), "line-list")));
-  const summary = panel("評審摘要", el("div", "", pairs(totals, "assessment-totals"), ...notes), actionGroup);
+  const summary = panel("評審摘要", el("div", "", pairs(totals, "assessment-totals"), gauge, ...notes), actionGroup);
   const resolution = record.resolution ? panel("人工覆核記錄", pairs([["登記人", record.resolution.actor], ["覆核理由", record.resolution.reason]])) : null;
   const decision = record.decision ? panel("批核記錄", pairs([
     ["結果", statusLabel(record.decision.outcome)], ["登記人", record.decision.actor], ["理由", record.decision.reason],
@@ -875,7 +974,7 @@ function projectView(record) {
     ]],
   ];
   return el("div", "stack", summary, ...tables.map(([title, rows, columns, render]) => panel(title,
-    rows?.length ? table(columns, rows.map(render)) : el("p", "muted", "未有記錄。"))));
+    rows?.length ? table(columns, rows.map(render)) : emptyBlock("未有記錄。", null, "project"))));
 }
 
 const severityTone = { info: "info", warning: "warning", error: "error", critical: "error" };
@@ -890,7 +989,7 @@ function evidenceCards(data) {
       item.quote ? el("blockquote", "quotation block-text", item.quote) : null,
       item.value ? el("p", "line-detail", `結構化值：${valueText(item.value)}`) : null));
     return el("details", "evidence",
-      el("summary", "", `${badge(card.rank_label || "依據", severityTone[card.severity] || "")} ${valueText(card.claim)}`),
+      el("summary", "", badge(card.rank_label || "依據", severityTone[card.severity] || ""), " ", valueText(card.claim)),
       el("div", "stack",
         el("p", "", el("strong", "", "理由："), valueText(card.rationale)),
         card.imputed ? el("p", "line-detail", `推斷標記：${valueText(card.imputed_note)}`) : null,
@@ -924,10 +1023,13 @@ function scoreView(data) {
   }
   const steps = score.steps || [];
   const rows = steps.map((step) => [valueText(step.name), numberText(step.score), numberText(step.max_score),
-    numberText(step.weight), numberText(step.contribution)]);
+    numberText(step.weight), numberText(step.contribution),
+    typeof step.score === "number" && typeof step.max_score === "number" && step.max_score > 0
+      ? ratioBar(step.score, step.max_score)
+      : "—"]);
   const tableNode = steps.length ? table([
-    ["維度", ""], ["原始分", "numeric"], ["滿分", "numeric"], ["歸一化權重", "numeric"], ["百分制貢獻", "numeric"],
-  ], rows) : el("p", "muted", "沒有可評分的維度。");
+    ["維度", ""], ["原始分", "numeric"], ["滿分", "numeric"], ["歸一化權重", "numeric"], ["百分制貢獻", "numeric"], ["得分率", "bar"],
+  ], rows) : emptyBlock("沒有可評分的維度。", null, "review");
   const total = score.total === null || score.total === undefined ? "不完整（缺維度）" : numberText(score.total);
   return panel("確定性評分", el("div", "stack", pairs([
     ["總分", total], ["缺失維度", valueText(score.missing)],
@@ -978,7 +1080,7 @@ function auditView(record) {
   return panel("個案操作紀錄", rows.length ? table([
     ["時間（香港）", "number"], ["操作", ""], ["操作者", ""], ["詳情", ""],
   ], rows.map((entry) => [timeText(entry.ts), valueText(auditLabels[entry.action] || entry.action), valueText(entry.actor),
-    el("span", "block-text", valueText(entry.detail))])) : el("p", "muted", "未有操作紀錄。"));
+    el("span", "block-text", valueText(entry.detail))])) : emptyBlock("未有操作紀錄。", "此個案的每一次操作都會在此留痕。", "audit"));
 }
 
 // ---------- P1-07/P1-08：個案「通知與派發」分頁、派發佇列與批次預覽 ----------
@@ -1157,12 +1259,14 @@ async function renderNotices() {
     });
     const pendingTable = rows.length
       ? table([["選取", ""], ["申請編號", ""], ["項目", ""], ["申請人", ""], ["簽發時間", "number"]], rows)
-      : el("p", "muted", "沒有待派發的個案。");
+      : el("div", "stack", el("p", "muted", "沒有待派發的個案。"),
+        el("p", "hint", "個案完成人工簽發後會出現在這裡；請先在個案「評審與批核」完成簽發。"));
     const history = (records.items || []).length
       ? table([["建立時間", "number"], ["申請編號", ""], ["狀態", ""], ["主旨", ""], ["嘗試", "number"]],
         records.items.map((row) => [timeText(row.created_at), valueText(String(row.case_id || "").slice(0, 8)),
           noticeStatusBadge(row.state), valueText(row.subject), numberText(row.attempts)]))
-      : el("p", "muted", "尚無派發記錄。");
+      : el("div", "stack", el("p", "muted", "尚無派發記錄。"),
+        el("p", "hint", "派發後的每一次嘗試與狀態變更都會記錄在這裡。"));
     show(viewTitle("通知派發", "已簽發個案在此核對收件人與內容後派發。",
       el("div", "actions",
         button("重新載入", () => renderNotices(), "secondary"),
@@ -1247,7 +1351,8 @@ function renderCase(focus = false) {
   const statusbar = el("div", "case-statusbar",
     el("div", "status-line", el("span", "status-label", "個案狀態"), statusBadge(assessment.status)),
     el("div", "status-line", el("span", "status-label", "待處理事項"),
-      ...(holds.length ? holds.map(statusBadge) : [el("span", "hint", "無")])));
+      ...(holds.length ? holds.map(statusBadge) : [el("span", "hint", "無")])),
+    stageBar(assessment.status));
   const tabsList = el("div", "tabs");
   tabsList.setAttribute("role", "tablist");
   tabsList.setAttribute("aria-label", "個案分頁");
@@ -1645,6 +1750,394 @@ function projectForm(record) {
   });
 }
 
+// ---------- 系統管理頁（計劃成員／賬號／個案可見性／審計鏈） ----------
+
+const adminRenderers = {
+  members: renderPlanMembers,
+  accounts: renderAccounts,
+  grants: renderGrants,
+  audit: renderAuditChain,
+};
+
+function renderAdmin(page) {
+  const target = adminPages.find((item) => item.key === page);
+  if (!target || !adminRenderers[page]) {
+    location.hash = queueHref("all");
+    return;
+  }
+  if (!target.allowed()) {
+    show(viewTitle(target.title), messageBox("此頁面僅限管理員（或審計員）使用；如需權限請聯絡系統管理員。", "error"));
+    return;
+  }
+  adminRenderers[page]();
+}
+
+function adminLoading(title, lead, reload) {
+  const label = el("p", "loading-label", "正在載入…");
+  label.setAttribute("role", "status");
+  show(viewTitle(title, lead, button("重新載入", reload, "secondary", "reload")), label);
+}
+
+function roleText(role) {
+  return roleLabels[role] || role || "—";
+}
+
+function planMemberPath(planId) {
+  return "/api/plans/" + encodeURIComponent(planId) + "/members";
+}
+
+async function renderPlanMembers(focusPlan = false) {
+  const route = state.route;
+  const title = "計劃成員與授權";
+  const lead = "計劃成員制是唯一授權依據：新建賬號須由管理員在此顯式授予計劃角色，否則該賬號看不到任何計劃。";
+  adminLoading(title, lead, () => renderPlanMembers());
+  try {
+    const [plans, accounts] = await Promise.all([api("/api/plans"), api("/api/auth/accounts")]);
+    if (state.route !== route) return;
+    if (!plans.length) {
+      show(viewTitle(title, lead), messageBox("沒有可管理的計劃。", "warning"));
+      return;
+    }
+    const planId = plans.some((plan) => plan.program_id === state.adminPlan)
+      ? state.adminPlan : plans[0].program_id;
+    state.adminPlan = planId;
+    const data = await api(planMemberPath(planId));
+    if (state.route !== route) return;
+    const members = data.members || [];
+    const planSelect = selectControl(
+      plans.map((plan) => [plan.program_id, plan.name + "（" + plan.program_id + "）"]), planId, "資助計劃");
+    planSelect.addEventListener("change", () => {
+      state.adminPlan = planSelect.value;
+      renderPlanMembers(true);
+    });
+    const memberTable = members.length
+      ? table([
+        ["賬號", ""], ["顯示名", ""], ["計劃角色", ""], ["全局角色", ""], ["狀態", ""],
+        ["授予人", ""], ["授予時間", "number"], ["操作", ""],
+      ], members.map((member) => [
+        el("span", "id-text", member.account_id),
+        valueText(member.display_name),
+        badge(roleText(member.role), "info"),
+        valueText(roleText(member.global_role)),
+        member.disabled ? badge("已停用", "error") : badge("啟用", "success"),
+        valueText(member.granted_by),
+        timeText(member.granted_at),
+        button("撤銷", async () => {
+          if (!window.confirm("確定撤銷 " + member.account_id + " 在計劃 " + planId + " 的成員資格？撤銷後該賬號即無法存取此計劃。")) return;
+          try {
+            await api(planMemberPath(planId) + "/" + encodeURIComponent(member.account_id), { method: "DELETE" });
+            notice("已撤銷 " + member.account_id + " 的計劃成員資格。", "success");
+            renderPlanMembers();
+          } catch (error) {
+            notice(error.message, "error");
+          }
+        }, "quiet"),
+      ]))
+      : el("div", "stack",
+        messageBox("此計劃尚未有任何成員。", "warning"),
+        el("p", "muted", "成員表為空代表除了管理員與審計員，沒有人能存取此計劃；請在下方授予第一個成員。"));
+    show(viewTitle(title, lead, button("重新載入", () => renderPlanMembers(), "secondary", "reload")),
+      el("div", "stack",
+        panel("選擇計劃", field("資助計劃", planSelect, "切換後重新載入該計劃的成員清單。")),
+        panel("成員（" + members.length + "）", memberTable),
+        panel("授予／改授計劃角色", memberGrantForm(planId, accounts))));
+    if (focusPlan) content.querySelector('[aria-label="資助計劃"]')?.focus();
+  } catch (error) {
+    if (state.route !== route) return;
+    showFailure(title, error, () => renderPlanMembers());
+  }
+}
+
+function memberGrantForm(planId, accounts) {
+  const choices = accounts.filter((account) => !account.disabled)
+    .map((account) => [account.id, account.display_name + "（" + account.id + "）"]);
+  const accountSelect = selectControl(choices, choices.length ? choices[0][0] : "", "成員賬號");
+  const roleSelect = selectControl(planRoleChoices, "operator", "計劃角色");
+  const errors = el("div");
+  errors.setAttribute("role", "alert");
+  const submit = button("授予／改授角色", null, "primary");
+  submit.type = "submit";
+  const form = el("form", "form-layout",
+    choices.length
+      ? el("div", "form-grid",
+        field("成員賬號", accountSelect, "只列出未停用的賬號；admin／audit 是全局例外，不入成員表。"),
+        field("計劃角色", roleSelect, "經辦＝收件與指派評審；評審＝評分；主管＝簽發；財務＝台帳。"))
+      : messageBox("沒有可授予的啟用賬號。", "warning"),
+    errors,
+    el("div", "actions", submit));
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (submit.disabled || !choices.length) return;
+    const activeRoute = state.route;
+    errors.replaceChildren();
+    submit.disabled = true;
+    try {
+      const result = await jsonRequest(planMemberPath(planId), "POST",
+        { account_id: accountSelect.value, role: roleSelect.value });
+      if (state.route !== activeRoute) return;
+      notice("已授予 " + result.member.account_id + "：" + roleText(result.member.role) + "（" + planId + "）。", "success");
+      renderPlanMembers();
+    } catch (error) {
+      errors.replaceChildren(messageBox(error.message, "error"));
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  return form;
+}
+
+async function renderAccounts() {
+  const route = state.route;
+  const title = "賬號管理";
+  const lead = "停用賬號會即時撤銷其全部會話；不可停用當前登入的管理員賬號。賬號由機構單一登入或部署初始化建立，此處不提供新增。";
+  adminLoading(title, lead, () => renderAccounts());
+  try {
+    const accounts = await api("/api/auth/accounts");
+    if (state.route !== route) return;
+    const rows = accounts.map((account) => {
+      const self = Boolean(state.me) && account.id === state.me.account_id;
+      const toggle = button(account.disabled ? "恢復" : "停用", async () => {
+        if (!account.disabled && !window.confirm("確定停用賬號 " + account.id + "？其全部會話會即時失效。")) return;
+        try {
+          await jsonRequest("/api/auth/disable", "POST", { username: account.id, restore: Boolean(account.disabled) });
+          notice(account.disabled ? "已恢復賬號 " + account.id + "。" : "已停用賬號 " + account.id + "，其會話已即時撤銷。", "success");
+          renderAccounts();
+        } catch (error) {
+          notice(error.message, "error");
+        }
+      }, account.disabled ? "secondary" : "quiet");
+      if (self) {
+        toggle.disabled = true;
+        toggle.title = "不可停用當前登入的管理員賬號。";
+      }
+      return [
+        el("span", "id-text", account.id),
+        valueText(account.display_name),
+        valueText(roleText(account.role)),
+        account.disabled ? badge("已停用", "error") : badge("啟用", "success"),
+        timeText(account.created_at),
+        toggle,
+      ];
+    });
+    show(viewTitle(title, lead, button("重新載入", () => renderAccounts(), "secondary", "reload")),
+      panel("賬號（" + accounts.length + "）", rows.length
+        ? table([["賬號", ""], ["顯示名", ""], ["全局角色", ""], ["狀態", ""], ["建立時間", "number"], ["操作", ""]], rows)
+        : emptyBlock("沒有任何賬號。", null, "users")));
+  } catch (error) {
+    if (state.route !== route) return;
+    showFailure(title, error, () => renderAccounts());
+  }
+}
+
+async function renderGrants() {
+  const route = state.route;
+  const title = "個案可見性白名單";
+  const lead = "白名單是個案級授權：列入的賬號只會看到被授權的個案，未列入者一律按「找不到」處理（防枚舉）。";
+  adminLoading(title, lead, () => renderGrants());
+  try {
+    const [data, accounts, cases] = await Promise.all([
+      api("/api/access/grants"), api("/api/auth/accounts"), api("/api/cases")]);
+    if (state.route !== route) return;
+    const records = Array.isArray(cases) ? cases : (cases.items || []);
+    const status = panel("目前狀態", el("div", "stack",
+      pairs([
+        ["個案級授權開關", data.enabled ? badge("已啟用", "success") : badge("未啟用", "warning")],
+        ["目前模式", data.mode === "whitelist" ? badge("白名單", "info") : badge("指派或未設定", "info")],
+      ]),
+      data.enabled ? null : messageBox("授權表已保存但未生效：須以 GRANTFLOW_CASE_SCOPE=1 啟動才會過濾個案。", "warning"),
+      el("p", "hint", "此開關只控制白名單這一層；指派閘（未指派者讀不到個案）與盲評投影不受它影響。"),
+      data.mode === "whitelist" ? null
+        : el("p", "hint", "目前沒有任何白名單條目：個案可見性走指派模式（評審只見已指派且未迴避的個案）。")));
+    show(viewTitle(title, lead, button("重新載入", () => renderGrants(), "secondary", "reload")),
+      el("div", "stack", status, panel("授權表", grantsEditor(data.grants || {}, records, accounts))));
+  } catch (error) {
+    if (state.route !== route) return;
+    showFailure(title, error, () => renderGrants());
+  }
+}
+
+function grantsEditor(grants, cases, accounts) {
+  const rows = el("div", "stack");
+  const caseChoices = cases.map((record) => [record.id, record.app_id + " · " + (record.title || "未命名申請")]);
+  const accountList = el("datalist");
+  accountList.id = "grant-account-options";
+  for (const account of accounts) {
+    const option = el("option");
+    option.value = account.id;
+    accountList.append(option);
+  }
+  const errors = el("div");
+  errors.setAttribute("role", "alert");
+
+  function addRow(account = "", ids = []) {
+    const selected = new Set(ids);
+    const accountInput = input("text", account, { placeholder: "賬號" });
+    accountInput.setAttribute("list", "grant-account-options");
+    const chips = el("div", "chip-list");
+    const picker = selectControl([["", "加入個案…"], ...caseChoices], "", "加入個案");
+    function renderChips() {
+      if (!selected.size) {
+        chips.replaceChildren(el("span", "hint", "尚未加入任何個案；此賬號將看不到任何個案。"));
+        return;
+      }
+      chips.replaceChildren(...[...selected].map((id) => {
+        const record = cases.find((item) => item.id === id);
+        const remove = button("移除", () => { selected.delete(id); renderChips(); }, "quiet");
+        remove.setAttribute("aria-label", "移除個案 " + (record?.app_id || id));
+        return el("span", "chip", el("span", "id-text", record?.app_id || id), remove);
+      }));
+    }
+    picker.addEventListener("change", () => {
+      if (!picker.value) return;
+      selected.add(picker.value);
+      picker.value = "";
+      renderChips();
+    });
+    const removeRow = button("移除此列", () => row.remove(), "quiet", "trash");
+    const row = el("div", "grant-row",
+      field("賬號", accountInput),
+      el("div", "field", el("span", "field-label", "可見個案"), chips, picker),
+      removeRow);
+    row.readGrants = () => ({ account: accountInput.value.trim(), ids: [...selected] });
+    rows.append(row);
+    renderChips();
+  }
+
+  const entries = Object.entries(grants);
+  for (const [account, ids] of entries) addRow(account, ids);
+  if (!entries.length) addRow();
+
+  function read() {
+    const result = {};
+    for (const row of rows.children) {
+      const { account, ids } = row.readGrants();
+      if (!account && !ids.length) continue;
+      if (!account) throw new Error("有一列已選個案但未填賬號，請補上賬號或移除該列。");
+      const key = account.toLowerCase();
+      result[key] = [...new Set([...(result[key] || []), ...ids])];
+    }
+    return result;
+  }
+
+  const add = button("新增一列", () => addRow(), "secondary", "plus");
+  const save = button("儲存授權表", async () => {
+    let payload;
+    try {
+      payload = read();
+    } catch (error) {
+      errors.replaceChildren(messageBox(error.message, "error"));
+      return;
+    }
+    const warning = Object.keys(payload).length
+      ? "儲存會以這份清單整表覆蓋現有授權表，確定繼續？"
+      : "目前沒有任何條目：儲存後會建立空白名單，除管理員外所有賬號都看不到任何個案。確定繼續？";
+    if (!window.confirm(warning)) return;
+    const activeRoute = state.route;
+    errors.replaceChildren();
+    save.disabled = true;
+    try {
+      const result = await jsonRequest("/api/access/grants", "PUT", { grants: payload });
+      if (state.route !== activeRoute) return;
+      notice(result.note || "授權表已保存。", result.enabled ? "success" : "warning");
+      renderGrants();
+    } catch (error) {
+      errors.replaceChildren(messageBox(error.message, "error"));
+    } finally {
+      save.disabled = false;
+    }
+  }, "primary");
+
+  return el("div", "stack", accountList, rows,
+    el("div", "actions", add, save), errors,
+    el("p", "hint", "授權表以「賬號 → 內部個案 ID」儲存；此處以申請編號挑選，系統會換成對應的內部 ID。空白名單代表未授權任何人（管理員除外）。"));
+}
+
+async function renderAuditChain() {
+  const route = state.route;
+  const title = "審計鏈";
+  const lead = "由 seq 1 重算全鏈並核對封存章；每次校驗、封存與導出本身都會記入鏈。";
+  adminLoading(title, lead, () => renderAuditChain());
+  try {
+    const result = await api("/api/audit/verify");
+    if (state.route !== route) return;
+    const intact = result.first_bad === null;
+    const verification = panel("鏈校驗結果", el("div", "stack",
+      messageBox(intact ? "審計鏈完好：自 seq 1 起逐格重算一致。"
+        : "審計鏈在 seq " + result.first_bad + " 出現異常，請立即調查並保留現場。", intact ? "success" : "error"),
+      metricTiles([
+        ["事件總數", numberText(result.count), ""],
+        ["最後序號", numberText(result.last_seq), ""],
+        ["第一個異常位置", intact ? "無" : numberText(result.first_bad), intact ? "" : "warning"],
+        ["已核對封存章", result.seals_checked ? numberText(result.seals_checked) : "0（未檢查）", result.seals_checked ? "" : "warning"],
+      ]),
+      el("p", "hint", "first_bad 為 null 代表完好。seals_checked 為 0 代表未檢查封存章（鏈已斷裂時不再核對），不代表封存章通過；尾端截斷的證明力依賴定期封存。")));
+    const seal = panel("封存", el("div", "stack",
+      el("p", "block-text", "為目前鏈尾蓋章（seq／hash／前綴事件數）。同一 seq 重複封存不會產生重複章。"),
+      roleIs("admin")
+        ? el("div", "actions", button("封存當前前綴", async () => {
+          if (!window.confirm("確定為目前審計鏈尾端蓋章？")) return;
+          try {
+            const sealed = await jsonRequest("/api/audit/seal", "POST", {});
+            notice("已封存至 seq " + sealed.seq + "（前綴 " + sealed.count + " 格，" + timeText(sealed.sealed_at) + "）。", "success");
+            renderAuditChain();
+          } catch (error) {
+            notice(error.message, "error");
+          }
+        }, "primary"))
+        : messageBox("封存僅限管理員執行；審計員可校驗與導出。", "warning")));
+    const afterSeq = input("number", "0", { min: "0", step: "1" });
+    const limit = input("number", "1000", { min: "1", max: "10000", step: "1" });
+    const exportPanel = panel("導出 JSONL", el("div", "stack",
+      el("div", "form-grid",
+        field("起始序號（after_seq）", afterSeq, "只導出 seq 大於此值的事件；0 代表由頭開始。"),
+        field("筆數上限（limit）", limit, "單次上限 10000；端點會自行夾住。")),
+      el("div", "actions", button("導出審計事件", async () => {
+        try {
+          const count = await downloadAuditExport(Number(afterSeq.value) || 0, Number(limit.value) || 1000);
+          notice("已導出 " + count + " 筆審計事件（JSONL）。", "success");
+        } catch (error) {
+          notice(error.message, "error");
+        }
+      }, "secondary", "download")),
+      el("p", "hint", "每次導出都會在鏈上留下一筆 audit_exported 事件。")));
+    show(viewTitle(title, lead, button("重新載入", () => renderAuditChain(), "secondary", "reload")),
+      el("div", "stack", verification, seal, exportPanel));
+  } catch (error) {
+    if (state.route !== route) return;
+    showFailure(title, error, () => renderAuditChain());
+  }
+}
+
+async function downloadAuditExport(afterSeq, limit) {
+  const headers = { Accept: "application/x-ndjson" };
+  const token = sessionToken();
+  if (token) headers.Authorization = "Bearer " + token;
+  let response;
+  try {
+    response = await fetch("/api/audit/export?after_seq=" + encodeURIComponent(afterSeq)
+      + "&limit=" + encodeURIComponent(limit), { headers });
+  } catch {
+    throw new Error("無法連接本機伺服器。請確認程式正在執行後重試。");
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    const detail = data?.detail;
+    throw new Error(Array.isArray(detail)
+      ? detail.map((item) => item.msg || valueText(item)).join("。")
+      : detail || "導出失敗（" + response.status + "）。");
+  }
+  const text = await response.text();
+  const url = URL.createObjectURL(new Blob([text], { type: "application/x-ndjson" }));
+  const anchor = el("a");
+  anchor.href = url;
+  anchor.download = "audit-events-after-" + afterSeq + ".jsonl";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return text.split("\n").filter(Boolean).length;
+}
+
 function navigate(focus = true) {
   const route = readRoute();
   state.route = route;
@@ -1667,6 +2160,11 @@ function navigate(focus = true) {
   }
   if (route.view === "notices") {
     renderNotices();
+    if (focus) content.focus();
+    return;
+  }
+  if (route.view === "admin") {
+    renderAdmin(route.page);
     if (focus) content.focus();
     return;
   }
@@ -1763,7 +2261,7 @@ function renderIdentity() {
     `${me.display_name || me.account_id} · ${roleLabels[me.role] || me.role}`)];
   if (hasGlobalPlanAccess()) nodes.push(badge("全部計劃", "info"));
   else if (planCount()) nodes.push(badge(`計劃 ${planCount()}`, "info"));
-  nodes.push(button("登出", signOut, "quiet"));
+  nodes.push(button("登出", me.auth_method === "bearer" ? toggleAuth : signOut, "quiet"));
   identityNode.replaceChildren(...nodes);
 }
 
@@ -1773,15 +2271,10 @@ function renderAuthControls() {
   const toggle = document.querySelector("#auth-toggle");
   const identity = document.querySelector("#auth-identity");
   if (!toggle || !identity) return;
-  toggle.hidden = false;
-  if (state.me) {
-    toggle.textContent = "登出";
-    identity.textContent = `${state.me.display_name}（${state.me.role}）`;
-    identity.hidden = state.me.auth_method !== "bearer";
-  } else {
-    toggle.textContent = "登入";
-    identity.hidden = true;
-  }
+  // 已登入時登出統一由身份區負責（Bearer 走 toggleAuth、Cookie/Basic 走 signOut），避免頂欄出現兩個登出。
+  toggle.hidden = Boolean(state.me);
+  toggle.textContent = "登入";
+  identity.hidden = true;
 }
 
 function showLoginDialog() {
@@ -1853,7 +2346,8 @@ async function loadMe() {
     state.me = await api("/api/auth/me");
     demoButton.hidden = Boolean(state.me) && !["operator", "admin"].includes(state.me.role);
     if (state.me?.demo_mode) {
-      notice("本機演示模式：弱口令賬號與批量評分便捷通道已開啟，禁止用於真實評審。如要啟用身份綁定，請以 GRANTFLOW_ENFORCE_IDENTITY=1 啟動。", "error", true);
+      state.keepNotice = true;
+      notices.replaceChildren(demoBanner());
     }
   } catch (error) {
     state.me = null;
