@@ -105,7 +105,8 @@ def _sign(claims: dict, algorithm: str, key, *, kid: str | None = "rsa-1",
 
 def _tamper_signature(token: str) -> str:
     header_b64, claims_b64, _ = token.split(".")
-    return f"{header_b64}.{claims_b64}.{_b64(b'\x00' * 64)}"
+    sig_b64 = _b64(bytes(64))
+    return f"{header_b64}.{claims_b64}.{sig_b64}"
 
 
 def _config(**overrides) -> OIDCConfig:

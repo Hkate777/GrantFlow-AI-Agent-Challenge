@@ -144,7 +144,7 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify
 
 | 項目 | 結果 | 備註 |
 |---|---|---|
-| `python -m pytest tests -q` | **608 passed + 7 skipped + 1 failed** | 唯一失敗 `tests/test_security.py::test_vault_roundtrip_and_file_security`：Windows 無 POSIX 權限位，改動前基線同樣失敗 |
+| `python3.11 -m pytest tests -q` | **665 passed + 3 skipped（收集 668）** | 2026-12-13 兩線合併後實測；OIDC 測試的 3.11 語法錯誤已修復並全數納入，vault 權限位在 POSIX 環境通過 |
 | 審計鏈 | 43 passed | 篡改、seal、並發、黃金向量、UTC 時刻 |
 | 計劃授權 | 53 passed | 跨計劃矩陣、角色白名單、重啟不復活 |
 | OIDC | 81 passed | 假 IdP、RS/ES/HS、iss 尾斜線、azp、HTTPS、PKCE |
@@ -155,7 +155,7 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify
 | `node --check web/app.js` | exit 0 | 前端 CSRF 統一標頭修補後重跑 |
 | `.venv` 語言檢查 | exit 0 | 既有提示不阻塞 |
 
-> 注意：最後一次全套（608）在「前端 CSRF 標頭」修補之前；該修補只改 `web/app.js`，不影響 Python 測試，修補後已重跑 `node --check` 與 E2E（1 passed）。完整最終獨立審查因模型連線中斷**未完成**，本文件不宣稱已通過獨立終審。
+> 說明：上表總數為 2026-12-13 兩線合併並修復 OIDC 測試語法後的實測值；下表各分項為企業信任線提交時的各模組測試數，仍可單獨重跑。「前端 CSRF 標頭」修補只改 `web/app.js`，不影響 Python 測試。完整最終獨立審查因模型連線中斷**未完成**，本文件不宣稱已通過獨立終審。
 
 ---
 

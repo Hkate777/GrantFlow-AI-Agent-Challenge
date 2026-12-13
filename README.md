@@ -316,7 +316,7 @@ flowchart LR
 │   ├── export_summary.py       # 匯出評審總覽 Excel
 │   ├── vault_cli.py            # 加密密鑰環管理（set/get/list/delete/verify）
 │   └── pitch_demo.py           # 一鍵生成決賽演示全套物料：output/pitch/
-├── tests/                      # 263 項端到端測試（含安全、部署防護、審查回歸、可追溯、個案授權與寫穿、遷移、語義評估）
+├── tests/                      # 668 項端到端測試（收集數；665 passed + 3 skipped，含安全、部署防護、審查回歸、可追溯、個案授權與讀寫閘門、遷移、語義評估、OIDC、企業信任）
 ├── TEAM_HANDOFF.md             # 團隊交接説明（現況/歷史線/設計決策/分工）
 └── docs/                       # 架構説明 / 部署指南 / 版本説明 / 評審映射
 ```

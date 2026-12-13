@@ -122,6 +122,31 @@ def test_every_write_endpoint_honours_case_visibility(tmp_path):
     assert after["assignments"] == []
 
 
+def test_receipt_endpoint_honours_case_visibility(tmp_path):
+    """收件回執含申請人 PII，讀取可見性閘門必須同樣約束它（json 與 text 兩種格式）。
+
+    此前 receipt 端點直接 ``workspace.get(case_id)`` 漏傳 viewer/grants，在空白單下
+    operator/approver/finance 仍可取得完整回執，與相鄰的 report/pack/traceability
+    端點行為不一致，構成 PII 洩漏。
+    """
+    client = _client(tmp_path)
+    case = _submit(client, "WSCOPE-RECEIPT")
+    admin = make_admin(client)
+    _grant(client, admin, {})  # 空白單：除管理員外無人可見任何個案
+    base = f"/api/cases/{case['id']}/receipt"
+
+    # 對照組：管理員可見，回執正常回 200。
+    assert client.get(base, headers=admin).status_code == 200
+    assert client.get(base + "?format=text", headers=admin).status_code == 200
+
+    # 角色正確但個案不可見：幾種格式都須與其他讀端點一致回 404，不得洩漏 PII。
+    for user in ("demo", "approver_demo", "finance_demo"):
+        for suffix in ("", "?format=text"):
+            response = client.get(base + suffix, headers=_headers(user))
+            assert response.status_code == 404, f"{user}{suffix}: {response.text}"
+            assert "applicant" not in response.text
+
+
 def test_visible_and_assigned_reviewer_can_still_write(tmp_path):
     """白名單放行且獲指派：評審的正常申報與評分路徑不受影響。"""
     client = _client(tmp_path)

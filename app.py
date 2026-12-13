@@ -997,9 +997,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
 
     @api.exception_handler(CaseNotVisible)
     async def case_not_visible(_request, exc):
-        # 個案存在但無權查看：與不存在同樣回 404，避免枚舉。
+        # 個案存在但無權查看：與不存在同樣回 404，避免枚舉（不帶出異常內容）。
         return JSONResponse({"detail": "找不到申請個案。"}, status_code=404)
-        return JSONResponse({"detail": str(exc)}, status_code=404)
 
     @api.exception_handler(Forbidden)
     async def role_denied(_request, exc):
@@ -1529,7 +1528,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         回執不代表受理、通過或資助承諾；正式結果仍由授權人簽發。升級前的舊個案
         沒有 `intake` 記錄，回執由既有收件欄位推導並標示 legacy。
         """
-        detail, _app = workspace.get(case_id)
+        viewer, grants = _scope_args(identity)
+        detail, _app = workspace.get(case_id, viewer=viewer, grants=grants)
         _require_plan(identity, detail["program_id"], request=request, read=True)
         _require_case_access(detail, identity, request)  # P0-03：個案級授權
         intake, deadline = detail["intake"], detail["deadline"]

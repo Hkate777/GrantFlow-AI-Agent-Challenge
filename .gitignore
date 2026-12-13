@@ -6,3 +6,4 @@ output/
 .DS_Store
 .idea/
 .vscode/
+_merge_plan.json
