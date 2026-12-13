@@ -452,9 +452,15 @@ class Workspace:
     def _notice_config(self, program_id: str) -> NoticeConfig:
         return load_notice_config(self.notice_dir, program_id)
 
-    def _case_detail(self, case_id: str) -> tuple[dict, NoticeConfig]:
-        """個案詳情（含簽發時的評估與通知正文）與其計劃層通知配置。"""
-        detail, _ = self.get(case_id)
+    def _case_detail(self, case_id: str, *, detail: dict | None = None) -> tuple[dict, NoticeConfig]:
+        """個案詳情（含簽發時的評估與通知正文）與其計劃層通知配置。
+
+        ``detail`` 供授權閘門已取過詳情的呼叫端復用（審評 P2-3）：批次端點的
+        授權循環經 ``workspace.get(viewer, grants)`` 解析過同一份 payload，執行
+        循環直接傳入即可省去重複解析。
+        """
+        if detail is None:
+            detail, _ = self.get(case_id)
         return detail, self._notice_config(detail["program_id"])
 
     def _gate_body(self, case: dict, detail: dict, body: str) -> tuple[str, dict[str, int]]:
@@ -471,7 +477,7 @@ class Workspace:
                               program.budget_cap if program else None)
         return gate_text(body, Redactor(salt=f"notice:{case['id']}"), ledger=ledger)
 
-    def notice_preview(self, case_id: str) -> dict:
+    def notice_preview(self, case_id: str, *, detail: dict | None = None) -> dict:
         """預覽通知草稿：未簽發或收件人無效時不拋錯，原因一律放進 blockers 供畫面顯示。
 
         真正派發時才以 WorkspaceConflict 攔下（見 notice_dispatch），預覽與派發的
@@ -479,7 +485,7 @@ class Workspace:
         輸出閘門（`_gate_body`），操作員確認的就是收件人實際收到的文字；閘門命中
         另列 `gate_hits` 供畫面提示。
         """
-        detail, config = self._case_detail(case_id)
+        detail, config = self._case_detail(case_id, detail=detail)
         draft = build_draft(detail, config)
         with self.store.transaction() as connection:
             case = self.store.get(connection, case_id)
@@ -491,7 +497,7 @@ class Workspace:
                 "gate_hits": gate_hits,
                 "blockers": list(draft.blockers)}
 
-    def notice_dispatch(self, case_id: str, actor: str) -> dict:
+    def notice_dispatch(self, case_id: str, actor: str, *, detail: dict | None = None) -> dict:
         """派發通知：以冪等鍵寫入佇列，重複呼叫回傳既有記錄（created=False）。
 
         與預覽的差別是這裡不接受任何阻斷原因——未簽發或收件人無效一律衝突，
@@ -506,7 +512,7 @@ class Workspace:
         頁腳與免責聲明是派發時才拼接的外部文字，命中只記錄在審計，不阻斷派發。
         """
         actor = _actor(actor)
-        detail, config = self._case_detail(case_id)
+        detail, config = self._case_detail(case_id, detail=detail)
         draft = build_draft(detail, config)
         if draft.blockers:
             raise WorkspaceConflict("；".join(draft.blockers))
@@ -550,6 +556,13 @@ class Workspace:
         ``visible_case_ids`` 為個案級白名單的可見個案集合（case_scope）：與計劃級
         取交集，避免白名單模式下仍列出「看不到個案」的通知正文與收件人。None
         表示不做個案級過濾（舊行為／管理員）。
+
+        性能預算（審評 P2-2，文檔化不下推）：``plan_ids`` 或 ``visible_case_ids``
+        非 None 時，``delivery.list_notifications`` 不帶 LIMIT 全量拉取後再以
+        Python 過濾、切片分頁，每請求 O(全部通知)。實測約每千條通知增加數十
+        毫秒；通知隨個案累積，長期運行的機構部署應把可見個案集合下推到 SQL
+        （``case_id IN (...)`` 子查詢，LIMIT/OFFSET 留在 SQL 端），下推前後的
+        可見範圍必須一致並加對照測試後才可切換。
         """
         if visible_case_ids is not None and not visible_case_ids:
             return {"items": [], "total": 0, "limit": limit, "offset": offset}
@@ -578,7 +591,9 @@ class Workspace:
 
         ``plan_ids`` 同 ``notices``：只列出可見計劃內待派發的個案。
         ``visible_case_ids`` 同 ``notices``：個案級白名單過濾，避免列出看不到個案
-        的申請人資料。
+        的申請人資料。性能預算同 ``notices``（審評 P2-2）：``visible_case_ids``
+        非 None 時載入計劃內全部個案後再 Python 過濾，規模控制與下推路徑見
+        ``notices`` 與 ``CaseStore.list`` 的 docstring。
         """
         if visible_case_ids is not None and not visible_case_ids:
             return {"items": [], "total": 0}
@@ -599,13 +614,17 @@ class Workspace:
                           "decided_at": case["decision"].get("at", "")})
         return {"items": items[offset:offset + limit], "total": len(items)}
 
-    def notice_case(self, notification_id: str) -> str:
-        """通知所屬個案 ID（個案級可見性判定用）；通知不存在即 ``MissingNotification``。"""
+    def notice_owner(self, notification_id: str) -> tuple[str, str]:
+        """通知所屬個案 ID 與其計劃編號（一次查詢供個案級＋計劃級兩道閘共用）。
+
+        取代舊的 ``notice_case``／``notice_plan`` 兩次查詢；通知不存在即
+        ``MissingNotification``。
+        """
         with self.store.transaction() as connection:
             row = delivery.get_notification(connection, notification_id)
             if row is None:
                 raise delivery.MissingNotification("找不到通知記錄。")
-            return row["case_id"]
+            return row["case_id"], self.store.program_of(connection, row["case_id"])
 
     def notice_detail(self, notification_id: str) -> dict:
         """單一通知含嘗試記錄：`attempts` 是寄送次數（資料表欄位），逐次結果在 `attempt_rows`。"""
@@ -686,14 +705,6 @@ class Workspace:
         """個案所屬計劃（計劃級授權判定用）；個案不存在即 ``MissingCase``。"""
         with self.store.transaction() as connection:
             return self.store.program_of(connection, case_id)
-
-    def notice_plan(self, notification_id: str) -> str:
-        """通知所屬個案的計劃編號（計劃級授權判定用）。"""
-        with self.store.transaction() as connection:
-            row = delivery.get_notification(connection, notification_id)
-            if row is None:
-                raise delivery.MissingNotification("找不到通知記錄。")
-            return self.store.program_of(connection, row["case_id"])
 
     def submit(self, metadata: dict, files: list[tuple[str, bytes]], channel: str,
                *, actor: str | None = None, message_id: str = "") -> dict:

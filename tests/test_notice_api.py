@@ -294,22 +294,30 @@ def test_notice_dispatch_duplicate_and_batch(tmp_path):
     assert again.status_code == 200 and again.json()["created"] is False
     assert again.json()["notification"]["id"] == first.json()["notification"]["id"]
 
+    # 防枚舉（審評 P1-1）：批次裡混入不存在的個案整批 404，與「存在但不可見」
+    # 同碼，不得以逐案 blocked 的原因區分兩者。
+    assert client.post("/api/notifications/preview",
+                       json={"case_ids": ["missing-case"]}).status_code == 404
+    assert client.post("/api/notifications/preview",
+                       json={"case_ids": [signed["id"], "missing-case"]}).status_code == 404
+    assert client.post("/api/notifications/dispatch",
+                       json={"case_ids": ["missing-case"]}).status_code == 404
+
     preview = client.post("/api/notifications/preview", json={
-        "case_ids": [signed["id"], draft["id"], "missing-case"]})
+        "case_ids": [signed["id"], draft["id"]]})
     assert preview.status_code == 200
     preview_rows = preview.json()["results"]
     # 預覽的 status 只表示「這案預覽得出來」：阻斷原因一律放 blockers（未簽發也回
     # 200），只有派發才用 created／duplicate／blocked 表達取捨結果。
-    assert [row["status"] for row in preview_rows] == ["ok", "ok", "blocked"]
+    assert [row["status"] for row in preview_rows] == ["ok", "ok"]
     assert preview_rows[0]["blockers"] == [] and preview_rows[0]["draft"]["subject"]
     assert preview_rows[1]["blockers"]
-    assert preview_rows[2]["blockers"]
 
     batch = client.post("/api/notifications/dispatch", json={
-        "case_ids": [signed["id"], draft["id"], "missing-case"]})
+        "case_ids": [signed["id"], draft["id"]]})
     assert batch.status_code == 200
     rows = batch.json()["results"]
-    assert [row["status"] for row in rows] == ["duplicate", "blocked", "blocked"]
+    assert [row["status"] for row in rows] == ["duplicate", "blocked"]
     assert rows[0]["notification"]["id"] == first.json()["notification"]["id"]
     assert all(row["blockers"] for row in rows[1:])
 

@@ -899,15 +899,19 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
             return {case["id"] for case in workspace.store.list(
                 connection, viewer=viewer, grants=grants)}
 
-    def _require_case_visible(case_id: str, identity: Identity) -> None:
-        """個案級白名單閘：個案存在但不可見時拋 ``CaseNotVisible`` → 404。
+    def _require_case_visible(case_id: str, identity: Identity) -> dict:
+        """個案級白名單閘：個案存在但不可見時拋 ``CaseNotVisible`` → 404；可見則回傳詳情。
 
         與 receipt／詳情端點共用 ``workspace.get`` 的 ``viewer``／``grants`` 判定，
-        供通知等「先取計劃、後取個案」的端點補上個案級可見性（計劃級 ``_require_plan``
-        只授權計劃，不代表可見該計劃內每一個案）。
+        供通知等端點補上個案級可見性（計劃級 ``_require_plan`` 只授權計劃，不代表
+        可見該計劃內每一個案）。回傳詳情供呼叫端直接取 ``program_id`` 做計劃級
+        檢查，省去 ``case_program`` 的重複查詢與同一份 payload 的重複解析
+        （審評 P2-3）。防枚舉：個案不存在（``MissingCase``）與不可見同樣回 404，
+        呼叫端應先過本閘再查角色，令兩者對任何角色都不可區分（審評 P1-1）。
         """
         viewer, grants = _scope_args(identity)
-        workspace.get(case_id, viewer=viewer, grants=grants)
+        detail, _app = workspace.get(case_id, viewer=viewer, grants=grants)
+        return detail
 
     def _reviewer_account(reviewer_id: str) -> dict:
         """P1-04：指派前對 auth 校驗——賬號須存在、為 reviewer 角色且啓用中。"""
@@ -1636,18 +1640,18 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         角色受限的只讀端點：經辦／主管（該計劃）與 audit 跨計劃只讀；reviewer／
         finance 仍不可見（通知含申請人聯絡方式與結果內容）。
         """
-        _require_plan(identity, workspace.case_program(case_id), *ROLE_NOTICE,
+        detail = _require_case_visible(case_id, identity)  # 不存在與不可見同碼 404（防枚舉）
+        _require_plan(identity, detail["program_id"], *ROLE_NOTICE,
                       request=request, allow_audit=True)
-        _require_case_visible(case_id, identity)  # 個案級白名單：看不到個案者不得讀其通知草稿
-        return workspace.notice_preview(case_id)
+        return workspace.notice_preview(case_id, detail=detail)
 
     @api.post("/api/cases/{case_id}/notifications", status_code=201)
     def notice_dispatch(request: Request, case_id: str,
                         identity: Identity = Depends(_require_identity)):
         """確認派發（冪等）：新建回 201、已存在回 200；未簽發或收件人無效回 409。"""
-        _require_plan(identity, workspace.case_program(case_id), *ROLE_NOTICE, request=request)
-        _require_case_visible(case_id, identity)  # 個案級白名單：看不到個案者不得派發其通知
-        result = workspace.notice_dispatch(case_id, identity.display_name)
+        detail = _require_case_visible(case_id, identity)  # 不存在與不可見同碼 404（防枚舉）
+        _require_plan(identity, detail["program_id"], *ROLE_NOTICE, request=request)
+        result = workspace.notice_dispatch(case_id, identity.display_name, detail=detail)
         return JSONResponse(result, status_code=201 if result["created"] else 200)
 
     @api.post("/api/notifications/preview")
@@ -1655,22 +1659,27 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                              identity: Identity = Depends(_require_identity)):
         """批次預覽：逐案回報 ok／blocked，單案失敗不影響其他案。
 
-        逐案先驗計劃權限：無權限的個案不會被預覽，也不會被列入結果（直接 403），
-        避免以「blocked 原因」洩漏其他計劃的個案狀態。
+        防枚舉（審評 P1-1）：個案不存在與個案不可見一律整批 404（「找不到申請
+        個案。」），與單案端點同碼——不以逐案 blocked 的原因區分兩者，避免持有
+        operator／approver 角色者探測任意 case_id 的存在性。角色閘在其後：個案
+        可見但無經辦／主管角色仍回 403，不被吞掉。
+
+        已知邊界（審評 P3-4，文檔化不修碼）：本端點先做授權循環、後做執行循環，
+        兩段之間管理員可經 ``PUT /api/access/grants`` 並發改寫白名單，出現
+        「授權時可見、執行時已不可見」的毫秒級窗口（TOCTOU）。危害僅限單批
+        通知結果的瞬時不一致，與 OIDC state 的多 worker 限制同類，按已知限制
+        文檔化；如需消除須把授權與執行放進同一寫鎖事務。
         """
+        details = {}
         for case_id in data.case_ids:
-            try:
-                program_id = workspace.case_program(case_id)
-            except MissingCase:
-                # 不存在的個案不在此回 404：交由逐案結果回報 blocked（既有契約）。
-                continue
-            _require_plan(identity, program_id, *ROLE_NOTICE, request=request)
-            _require_case_visible(case_id, identity)  # 個案級白名單：不可見個案令整批請求 404
+            detail = _require_case_visible(case_id, identity)
+            _require_plan(identity, detail["program_id"], *ROLE_NOTICE, request=request)
+            details[case_id] = detail
         results = []
         for case_id in data.case_ids:
             try:
                 results.append({"case_id": case_id, "status": "ok",
-                                **workspace.notice_preview(case_id)})
+                                **workspace.notice_preview(case_id, detail=details[case_id])})
             except (WorkspaceConflict, ValueError, MissingCase) as exc:
                 results.append({"case_id": case_id, "status": "blocked",
                                 "blockers": [str(exc)]})
@@ -1681,20 +1690,20 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                               identity: Identity = Depends(_require_identity)):
         """批次確認：逐案回報 created／duplicate／blocked。
 
-        與批次預覽同一條規則：先逐案驗計劃權限（任一案無權即整個請求 403），
-        再逐案派發，單案衝突不影響其他案。
+        與批次預覽同一條規則：先逐案過個案級閘門（不存在與不可見一律整批 404，
+        防枚舉；見批次預覽的 docstring），再逐案驗計劃角色（任一案無權即 403），
+        其後逐案派發，單案衝突不影響其他案。TOCTOU 已知邊界同樣見批次預覽。
         """
+        details = {}
         for case_id in data.case_ids:
-            try:
-                program_id = workspace.case_program(case_id)
-            except MissingCase:
-                continue
-            _require_plan(identity, program_id, *ROLE_NOTICE, request=request)
-            _require_case_visible(case_id, identity)  # 個案級白名單：不可見個案令整批請求 404
+            detail = _require_case_visible(case_id, identity)
+            _require_plan(identity, detail["program_id"], *ROLE_NOTICE, request=request)
+            details[case_id] = detail
         results = []
         for case_id in data.case_ids:
             try:
-                outcome = workspace.notice_dispatch(case_id, identity.display_name)
+                outcome = workspace.notice_dispatch(case_id, identity.display_name,
+                                                    detail=details[case_id])
                 results.append({"case_id": case_id,
                                 "status": "created" if outcome["created"] else "duplicate",
                                 "notification": outcome["notification"]})
@@ -1709,48 +1718,50 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         """單一通知詳情：attempts 是次數，逐次結果在 attempt_rows。
 
         只讀端點：admin 全權、audit 跨計劃只讀，其餘須在該通知所屬個案計劃具備
-        經辦或主管角色（reviewer／finance 不可見通知內容）。
+        經辦或主管角色（reviewer／finance 不可見通知內容）。個案閘門在角色閘門
+        之前：通知不存在與所屬個案不可見同碼 404，不以 403 區分存在性（防枚舉）。
         """
-        _require_plan(identity, workspace.notice_plan(notification_id), *ROLE_NOTICE,
+        case_id, program_id = workspace.notice_owner(notification_id)
+        _require_case_visible(case_id, identity)
+        _require_plan(identity, program_id, *ROLE_NOTICE,
                       request=request, allow_audit=True)
-        _require_case_visible(workspace.notice_case(notification_id), identity)
         return workspace.notice_detail(notification_id)
 
     @api.post("/api/notifications/{notification_id}/retry")
     def notification_retry(request: Request, notification_id: str,
                            identity: Identity = Depends(_require_identity)):
         """人工重送：死信、已取消或已退信的通知可重排。"""
-        _require_plan(identity, workspace.notice_plan(notification_id), *ROLE_NOTICE,
-                      request=request)
-        _require_case_visible(workspace.notice_case(notification_id), identity)
+        case_id, program_id = workspace.notice_owner(notification_id)
+        _require_case_visible(case_id, identity)  # 不存在與不可見同碼 404（防枚舉）
+        _require_plan(identity, program_id, *ROLE_NOTICE, request=request)
         return workspace.notice_retry(notification_id, identity.display_name)
 
     @api.post("/api/notifications/{notification_id}/cancel")
     def notification_cancel(request: Request, notification_id: str, data: NoticeReasonInput,
                             identity: Identity = Depends(_require_identity)):
         """取消尚未寄出的通知（須附原因，寫入稽核）。"""
-        _require_plan(identity, workspace.notice_plan(notification_id), *ROLE_NOTICE,
-                      request=request)
-        _require_case_visible(workspace.notice_case(notification_id), identity)
+        case_id, program_id = workspace.notice_owner(notification_id)
+        _require_case_visible(case_id, identity)  # 不存在與不可見同碼 404（防枚舉）
+        _require_plan(identity, program_id, *ROLE_NOTICE, request=request)
         return workspace.notice_cancel(notification_id, identity.display_name, data.reason)
 
     @api.post("/api/notifications/{notification_id}/bounce")
     def notification_bounce(request: Request, notification_id: str, data: NoticeReasonInput,
                             identity: Identity = Depends(_require_identity)):
         """人工登記退信（已寄出或死信者，須附備註）。"""
-        _require_plan(identity, workspace.notice_plan(notification_id), *ROLE_NOTICE,
-                      request=request)
-        _require_case_visible(workspace.notice_case(notification_id), identity)
+        case_id, program_id = workspace.notice_owner(notification_id)
+        _require_case_visible(case_id, identity)  # 不存在與不可見同碼 404（防枚舉）
+        _require_plan(identity, program_id, *ROLE_NOTICE, request=request)
         return workspace.notice_bounce(notification_id, identity.display_name, data.reason)
 
     @api.get("/api/cases/{case_id}/notifications")
     def case_notifications(request: Request, case_id: str,
                            identity: Identity = Depends(_require_identity)):
         """逐案通知記錄（個案詳情頁的通知分頁）：經辦／主管（該計劃）與 audit 只讀。"""
-        program_id = workspace.case_program(case_id)
-        _require_plan(identity, program_id, *ROLE_NOTICE, request=request, allow_audit=True)
-        _require_case_visible(case_id, identity)
-        return workspace.notices(case_id=case_id, plan_ids=[program_id])
+        detail = _require_case_visible(case_id, identity)  # 不存在與不可見同碼 404（防枚舉）
+        _require_plan(identity, detail["program_id"], *ROLE_NOTICE,
+                      request=request, allow_audit=True)
+        return workspace.notices(case_id=case_id, plan_ids=[detail["program_id"]])
 
     # ---------- Task 6：計劃清單、成員管理與審計端點（規格 §5.2、§6、§8） ----------
 

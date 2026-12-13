@@ -74,6 +74,13 @@ class CaseStore:
         時 SQL 端不帶 LIMIT（過濾後行數不可預知），由 Python 切片分頁，確保
         review 不會因被過濾掉的個案而出現空頁錯位；未提供 viewer 時維持舊的
         SQL 分頁行為。
+
+        性能預算（審評 P2-2，文檔化不下推）：提供 ``viewer`` 時每請求都是
+        O(計劃內全部個案) 的 JSON 反序列化＋``can_view_case`` 判定。實測約
+        每千宗個案增加數十毫秒，建議單庫規模控制在數千宗以內；超出後應把
+        白名單交集下推到 SQL（參考 ``ASSIGNED_IDS`` 的 json_extract＋json_each
+        寫法改成 IN／JOIN 子查詢，LIMIT/OFFSET 留在 SQL 端），下推結果必須與
+        ``can_view_case`` 完全一致並加對照測試後才可切換。
         """
         from .access import can_view_case
 

@@ -223,3 +223,40 @@ def test_notice_endpoints_honour_case_visibility(tmp_path):
         response = client.get(path)
         assert response.status_code == 200, response.text
         assert cid not in response.text
+
+
+def test_notice_batch_endpoints_do_not_leak_case_existence(tmp_path):
+    """批次通知端點的防枚舉語義：不存在與不可見必須同一種回應（審評 P1-1）。
+
+    此前批次授權循環把 MissingCase 放行成逐案 blocked（HTTP 200），而
+    CaseNotVisible 令整批 404——兩種回應可區分，持有 operator/approver 角色者
+    可藉此探測任意 case_id 是否存在，破壞全項目「不存在與不可見同碼 404」的
+    防枚舉原則。修復後兩者一律整批 404，文案與單案端點一致；單案通知端點
+    亦把個案閘門提到計劃閘門之前，評委／財務對不可見個案不再以 403 區分。
+    """
+    client = _client(tmp_path)
+    case = _submit(client, "WSCOPE-BATCH")
+    admin = make_admin(client)
+    _grant(client, admin, {})  # 空白單：除管理員外無人可見
+    missing_id = "no-such-case"
+
+    for user in ("demo", "reviewer_demo"):
+        headers = _headers(user)
+        for path in ("/api/notifications/preview", "/api/notifications/dispatch"):
+            invisible = client.post(path, json={"case_ids": [case["id"]]}, headers=headers)
+            not_found = client.post(path, json={"case_ids": [missing_id]}, headers=headers)
+            # 兩種情形必須不可區分：同一狀態碼、同一回應主體。
+            assert invisible.status_code == 404, (user, path, invisible.text)
+            assert not_found.status_code == 404, (user, path, not_found.text)
+            assert invisible.text == not_found.text, (user, path)
+        # 單案通知端點同規則：不可見個案一律 404，不以 403 區分存在性。
+        assert client.get(f"/api/cases/{case['id']}/notice-preview",
+                          headers=headers).status_code == 404
+
+    # 對照：角色不符但個案可見仍是 403——角色閘未被吞掉，只統一「不存在 vs 不可見」。
+    visible = _submit(client, "WSCOPE-BATCH-V")
+    _grant(client, admin, {"reviewer_demo": [visible["id"]]})
+    response = client.post("/api/notifications/preview",
+                           json={"case_ids": [visible["id"]]},
+                           headers=_headers("reviewer_demo"))
+    assert response.status_code == 403, response.text

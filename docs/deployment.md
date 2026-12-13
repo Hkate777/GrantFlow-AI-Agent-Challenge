@@ -120,6 +120,8 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify  # �
 
 啟用 `GRANTFLOW_CASE_SCOPE=1` 時，授權表（`GET/PUT /api/access/grants`）須包含**所有需要寫操作的帳號**，不限評委：經辦要收件指派、主管要簽發、財務要登記台帳，任一角色未列入，其讀寫都會收到「找不到個案」。這是個案存在但無權查看時刻意與不存在同碼的設計，避免外界枚舉個案，不是權限故障。管理員不受白名單約束。排查時先以該帳號登入 `GET /api/auth/me` 確認 `case_scope` 為 `true`，再請管理員檢查 `PUT /api/access/grants` 是否漏登該帳號。工作台在啟用個案授權而目前帳號零可見個案時，列表頁會顯示對應提示，說明從何處查起。
 
+**規模預算**：個案級授權下的個案清單與通知佇列，目前每請求會載入計劃內全部個案／通知後在應用層過濾（`CaseStore.list` 與 `Workspace.notices` 的 docstring 有實測數字與下推路徑）。單庫數千宗個案、萬條以下通知的機構部署不受影響；規模明顯超出時應先做 SQL 下推再上量，不要在無感知的情況下讓回應時間線性劣化。
+
 ## 三、雲端範例
 
 `deploy/fly.toml`：香港區域、持久卷 `/data`、強制 HTTPS、`/healthz` 檢查、至少一台機器常駐。使用前把 `app` 名稱與 `GRANTFLOW_ALLOWED_HOSTS` 換成自己的域名，建立同名卷後執行 `fly deploy`。
