@@ -182,3 +182,44 @@ def test_visible_but_unassigned_reviewer_still_cannot_write(tmp_path):
                            json={"revision": case["revision"], "has_conflict": False},
                            headers=_headers("reviewer_demo"))
     assert conflict.status_code == 422, conflict.text
+
+
+def test_notice_endpoints_honour_case_visibility(tmp_path):
+    """通知體系的讀寫端點必須與個案詳情共用個案級白名單閘門。
+
+    企業信任線的通知端點（12-02）只做計劃級授權，與 11-23 的個案白名單
+    未交叉接線：空白單下經辦仍可讀通知草稿（含申請人電郵）與派發通知，
+    與個案詳情 404 的行為不一致。此測試逐端點堵住該缺口。
+    """
+    client = _client(tmp_path)
+    case = _submit(client, "WSCOPE-NOTICE")
+    admin = make_admin(client)
+    _grant(client, admin, {})  # 空白單
+    cid = case["id"]
+
+    # 對照：管理員可見，通知草稿正常回 200。
+    assert client.get(f"/api/cases/{cid}/notice-preview", headers=admin).status_code == 200
+
+    # 按 case_id 的讀寫端點：全部 404，且不得帶出個案 ID／申請人電郵。
+    single = [
+        ("get", f"/api/cases/{cid}/notice-preview", None),
+        ("get", f"/api/cases/{cid}/notifications", None),
+        ("post", f"/api/cases/{cid}/notifications", {}),
+    ]
+    for method, path, body in single:
+        response = getattr(client, method)(path, json=body) if body is not None \
+            else getattr(client, method)(path)
+        assert response.status_code == 404, f"{method.upper()} {path}: {response.text}"
+        assert cid not in response.text and "example.test" not in response.text
+
+    # 批量端點：任一案不可見即整批 404（與單案一致，不以 blocked 原因洩漏）。
+    for path in ("/api/notifications/preview", "/api/notifications/dispatch"):
+        response = client.post(path, json={"case_ids": [cid]})
+        assert response.status_code == 404, f"{path}: {response.text}"
+        assert cid not in response.text
+
+    # 列表端點：可回 200 但不得列入不可見個案（通知正文含收件人 PII）。
+    for path in ("/api/notifications", "/api/notifications/pending"):
+        response = client.get(path)
+        assert response.status_code == 200, response.text
+        assert cid not in response.text

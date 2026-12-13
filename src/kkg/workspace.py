@@ -540,20 +540,30 @@ class Workspace:
         return {"created": created, "notification": notification}
 
     def notices(self, *, states=None, case_id=None, limit=None, offset=0,
-                plan_ids: list[str] | None = None) -> dict:
+                plan_ids: list[str] | None = None,
+                visible_case_ids: set[str] | None = None) -> dict:
         """通知清單：states 為 None 不篩選，空序列表示不合乎任何狀態（與 delivery 同語意）。
 
         ``plan_ids`` 為計劃級授權的可見計劃集合（規格 §5.2）：通知列本身不帶計劃
         別，先以個案歸屬投影出計劃再篩選；分頁在篩選後才切片，故 total 與畫面
         一致（不會出現空頁）。空集合代表不可見任何計劃。
+        ``visible_case_ids`` 為個案級白名單的可見個案集合（case_scope）：與計劃級
+        取交集，避免白名單模式下仍列出「看不到個案」的通知正文與收件人。None
+        表示不做個案級過濾（舊行為／管理員）。
         """
+        if visible_case_ids is not None and not visible_case_ids:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
         with self.store.transaction() as connection:
-            if plan_ids is None:
+            if plan_ids is None and visible_case_ids is None:
                 items = delivery.list_notifications(connection, states=states, case_id=case_id,
                                                     limit=limit, offset=offset)
                 total = delivery.count_notifications(connection, states=states, case_id=case_id)
                 return {"items": items, "total": total, "limit": limit, "offset": offset}
-            visible = self.store.ids_for_plans(connection, list(plan_ids))
+            visible = self.store.ids_for_plans(connection, list(plan_ids)) if plan_ids is not None else None
+            if visible is not None and visible_case_ids is not None:
+                visible = visible & visible_case_ids
+            elif visible_case_ids is not None:
+                visible = visible_case_ids
             rows = [row for row in delivery.list_notifications(
                 connection, states=states, case_id=case_id)
                 if row["case_id"] in visible]
@@ -562,13 +572,20 @@ class Workspace:
         return {"items": window, "total": total, "limit": limit, "offset": offset}
 
     def pending_notices(self, limit: int = 200, offset: int = 0,
-                        plan_ids: list[str] | None = None) -> dict:
+                        plan_ids: list[str] | None = None,
+                        visible_case_ids: set[str] | None = None) -> dict:
         """已簽發但沒有有效通知（或最後一條已取消）的個案。
 
         ``plan_ids`` 同 ``notices``：只列出可見計劃內待派發的個案。
+        ``visible_case_ids`` 同 ``notices``：個案級白名單過濾，避免列出看不到個案
+        的申請人資料。
         """
+        if visible_case_ids is not None and not visible_case_ids:
+            return {"items": [], "total": 0}
         with self.store.transaction() as connection:
             cases = self.store.list(connection, program_ids=plan_ids)
+            if visible_case_ids is not None:
+                cases = [case for case in cases if case["id"] in visible_case_ids]
             active = {row["case_id"] for row in delivery.list_notifications(
                 connection, states=list(self.NOTICE_ACTIVE_STATES))}
         items = []
@@ -581,6 +598,14 @@ class Workspace:
                           "applicant": app.applicant, "email": app.email,
                           "decided_at": case["decision"].get("at", "")})
         return {"items": items[offset:offset + limit], "total": len(items)}
+
+    def notice_case(self, notification_id: str) -> str:
+        """通知所屬個案 ID（個案級可見性判定用）；通知不存在即 ``MissingNotification``。"""
+        with self.store.transaction() as connection:
+            row = delivery.get_notification(connection, notification_id)
+            if row is None:
+                raise delivery.MissingNotification("找不到通知記錄。")
+            return row["case_id"]
 
     def notice_detail(self, notification_id: str) -> dict:
         """單一通知含嘗試記錄：`attempts` 是寄送次數（資料表欄位），逐次結果在 `attempt_rows`。"""
