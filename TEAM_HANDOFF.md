@@ -25,7 +25,7 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 
 | 項目 | 現況 |
 |---|---|
-| 測試 | **收集 670 項（`python3.11 -m pytest tests --collect-only -q`）**；通過／跳過數隨環境浮動：2026-12-14 裝有 opencc 的本機實測 **669 passed + 1 skipped**，缺 opencc 的環境為 **666 passed + 3 skipped**（skipped 為真實瀏覽器 E2E 與 opencc 契約測試；E2E 另設 `GRANTFLOW_E2E=1` 才跑）。OIDC 測試的 Python 3.11 語法錯誤已修復，81 項全數納入；vault 檔案權限位在 POSIX 環境通過。含兩線全部回歸：`test_assignments`／`test_case_scope`／`test_write_scope_bypass`／`test_bulk_score_bypass`／`test_blind_review`／`test_blind_api_leaks`／`test_page_consistency`／`test_migration`／`test_receipt`／`test_notice*`／`test_oidc`／`test_session`／`test_access`／`test_audit_chain`／`test_enterprise_api` |
+| 測試 | **收集 670 項（`python3.11 -m pytest tests --collect-only -q`，唯一穩定口徑）**；通過／跳過數隨環境浮動，浮動來源有三：E2E 默認跳過（設 `GRANTFLOW_E2E=1` 才跑）；缺 opencc 時 2 項契約測試跳過；**香港與紐約同處一個日曆日時 2 項時區跨日測試自動跳過**（`tests/test_timezone.py` 的日期判定在跨日時段才有意義）。2026-12-14 實測：跨日時段裝 opencc 為 **669 passed + 1 skipped**，同日時段為 **667 passed + 3 skipped**；缺 opencc 再各減 2 項。OIDC 測試的 Python 3.11 語法錯誤已修復，81 項全數納入；vault 檔案權限位在 POSIX 環境通過。含兩線全部回歸：`test_assignments`／`test_case_scope`／`test_write_scope_bypass`／`test_bulk_score_bypass`／`test_blind_review`／`test_blind_api_leaks`／`test_page_consistency`／`test_migration`／`test_receipt`／`test_notice*`／`test_oidc`／`test_session`／`test_access`／`test_audit_chain`／`test_enterprise_api` |
 | 語言檢查 | 通過（OpenCC `s2hk` 警告模式；`data/demo` 舊簡體輸入已豁免；新增檔案只觸發「查閱→查閲」同類誤判） |
 | Web 冒煙 | `/`、`app.js`、`styles.css`、`/api/program`、`/api/regions`、`/api/cases` 全 200 |
 | 兩線整合 | 已完成：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
@@ -81,7 +81,7 @@ git fetch origin; git switch main             # 新工作從 main 開分支
 
 # 依賴：Python 3.11（CI 與本次實測）；opencc 為可選（語言檢查用）
 python -m pip install -r requirements.txt
-python3.11 -m pytest tests -q                 # 收集 670；裝 opencc：669 passed + 1 skipped；缺 opencc：666 passed + 3 skipped
+python3.11 -m pytest tests -q                 # 收集 670（穩定口徑）；跳過數隨 opencc、E2E 與港紐是否同日浮動，詳見 §1
 python scripts/check_language.py              # 應通過（警告模式）
 
 # Web 工作台（獨立臨時 DB）
@@ -162,7 +162,7 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify   # 
 提交規範：commit 用繁體中文補英文前綴（`feat:`/`fix:`/`docs:`）；禁止提交 `.env`、任何本地 DB（`output/` 已被忽略）、任何真實機構資料；改 `Program`/`check.py`/`review.py` 必須附全套測試與語言檢查結果。推送前必先 `git fetch origin` 確認遠端 SHA（見 §2 第 5 點教訓）；git 的 GnuTLS 後推送不穩時改用 GitHub Git Data API。`main` 已打 `v1.0.0`/`v1.1.0` tag。正式版本變更走 PR + 新 tag，不急於升版。
 
 **PR 檢查清單**：
-- [ ] `python3.11 -m pytest tests -q` 收集 670；通過／跳過隨環境（裝 opencc：669 passed + 1 skipped；缺 opencc：666 passed + 3 skipped）
+- [ ] `python3.11 -m pytest tests -q` 收集 670；跳過數隨 opencc、E2E 與港紐是否同日浮動（詳見 §1），以「收集數一致且零 failed」為驗收標準
 - [ ] `node --check web/app.js` 通過；涉及界面者另跑 `GRANTFLOW_E2E=1 python -m pytest tests/test_browser_e2e.py -q`
 - [ ] `scripts/check_language.py` 通過/無新增警告
 - [ ] CLI 煙測 + Web 冒煙各跑一次
@@ -298,7 +298,7 @@ deploy/               fly.toml / render.yaml 雲端部署範例
 
 ## 10. 接手第一天建議
 
-1. `git switch main && git pull` → `python3.11 -m pytest tests -q`（收集 670；通過／跳過隨 opencc 與 E2E 環境浮動，詳見 §1；E2E 另設 `GRANTFLOW_E2E=1` 才跑）；異地啟動見 `docs/deployment.md`。
+1. `git switch main && git pull` → `python3.11 -m pytest tests -q`（收集 670；跳過數隨 opencc、E2E 與港紐是否同日浮動，詳見 §1；E2E 另設 `GRANTFLOW_E2E=1` 才跑）；異地啟動見 `docs/deployment.md`。
 2. **企業信任**：先跑 `python scripts/migrate_enterprise.py --db <你的庫>` 看 dry-run 計畫，再 `--apply`、`--verify`（應回 0）；之後才啟動服務，並以不同角色驗證「看不到非成員計劃」。本機演示模式未配置 OIDC，仍以 Basic／`/api/auth/login` 取得身份。
 3. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
 4. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。
