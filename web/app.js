@@ -275,20 +275,19 @@ function setSessionToken(token) {
 }
 
 async function api(path, options = {}) {
+  // 一次組好請求頭：Bearer 令牌與 CSRF 雙提交共用同一個物件；
+  // 不可在 try 內重新宣告 headers（內層遮蔽會令 GET 丟失 Authorization）。
   const headers = { Accept: "application/json", ...options.headers };
   if (location.protocol === "https:") headers["X-GrantFlow-Auth"] = "bearer";
   const token = sessionToken();
   if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
+  const method = (options.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const csrf = readCookie("grantflow_csrf");
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+  }
   let response;
   try {
-    // CSRF 雙提交：Cookie 會話的所有變更請求都必須帶 X-CSRF-Token（規格 §4.2、§10）。
-    // Basic/Bearer 請求帶了也不會被拒；沒有 Cookie（純 Basic 示範）時留空即可。
-    const method = (options.method || "GET").toUpperCase();
-
-    if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
-      const csrf = readCookie("grantflow_csrf");
-      if (csrf) headers["X-CSRF-Token"] = csrf;
-    }
     response = await fetch(path, { ...options, headers });
   } catch {
     throw new Error("無法連接本機伺服器。請確認程式正在執行後重試。");
@@ -868,10 +867,16 @@ function signoffRequirement(record, program) {
   ];
   if (record.decision) {
     lines.push("個案已簽發，評審記錄已鎖定。");
-  } else if (missing) {
+  } else if (missing && active >= minimum) {
     lines.push(`尚需 ${missing} 名評委提交評分，方可進入簽發。`);
+  } else if (!missing && active < minimum) {
+    // 已提交評分人數達標但指派不足：先指向真正的卡點（補指派），不要讓
+    // 「評分已達標」與「人數未達標」兩句並列出現、互相矛盾。
+    lines.push(`已提交評分人數達標，但已指派（未迴避）僅 ${active} 名，少於最低要求；請先在「評審指派與利益申報」補足指派。`);
+  } else if (missing) {
+    lines.push(`尚欠 ${Math.max(minimum - active, 0)} 個評審指派，且尚需 ${missing} 名評委提交評分，完成後方可進入簽發。`);
   } else {
-    lines.push("評分人數已達最低要求。");
+    lines.push("評分與指派人數均已達最低要求。");
   }
   if (!record.decision && holds.includes("pending_assignment")) {
     lines.push("仍有評審未指派，請先在「評審指派與利益申報」完成指派。");
@@ -890,8 +895,13 @@ function signoffPanel(record, program) {
     return panel("簽發要求", el("p", "hint", requirement.text), badge("已簽發", "success"));
   }
   const met = !requirement.missing && requirement.active >= requirement.minimum;
+  // 徽章直接講出還欠什麼：欠評分寫「尚欠 N 份評分」，欠指派寫「評審指派不足」。
+  const gap = met ? null
+    : requirement.scored >= requirement.minimum
+      ? `評審指派不足（欠 ${requirement.minimum - requirement.active} 名）`
+      : `尚欠 ${requirement.missing} 份評分`;
   return panel("簽發要求", el("p", "hint", requirement.text),
-    badge(met ? "人數達標" : "人數未達標", met ? "success" : "error"));
+    badge(met ? "人數達標" : gap, met ? "success" : "error"));
 }
 
 async function reviewView(record, program) {
@@ -1044,7 +1054,7 @@ function evalView(data) {
   const verdicts = data.verdicts || [];
   if (!verdicts.length) return null;
   const rows = verdicts.map((verdict) => [valueText(verdict.trace_id),
-    badge(verdict.rule_pass ? "規則通過" : "規則未過", verdict.rule_pass ? "ok" : "error"),
+    badge(verdict.rule_pass ? "規則通過" : "規則未過", verdict.rule_pass ? "success" : "error"),
     valueText((verdict.rules || []).map((rule) => rule.name).join("、")),
     valueText(verdict.judge?.available ? verdict.judge.verdict : "不可用")]);
   return panel("Trace 評測", el("div", "stack", table([
@@ -2301,7 +2311,7 @@ function showLoginDialog() {
       setSessionToken(result.token);
       document.querySelector("#login-backdrop")?.remove();
       await loadMe();
-      notice(`已登入：${result.display_name}`, "ok");
+      notice(`已登入：${result.display_name}`, "success");
       state.listReady = false;
       navigate(false);
       if (!["list", "new"].includes(state.route.view)) reloadRegistry();
@@ -2335,7 +2345,7 @@ async function toggleAuth() {
   state.me = null;
   renderAuthControls();
   demoButton.hidden = false;
-  notice("已登出。Basic 瀏覽器快取可能仍有效，請關閉瀏覽器以完全登出。", "ok");
+  notice("已登出。Basic 瀏覽器快取可能仍有效，請關閉瀏覽器以完全登出。", "success");
   state.listReady = false;
   navigate(false);
   if (!["list", "new"].includes(state.route.view)) reloadRegistry();
