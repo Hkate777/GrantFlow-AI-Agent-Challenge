@@ -276,6 +276,7 @@ function setSessionToken(token) {
 
 async function api(path, options = {}) {
   const headers = { Accept: "application/json", ...options.headers };
+  if (location.protocol === "https:") headers["X-GrantFlow-Auth"] = "bearer";
   const token = sessionToken();
   if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
   let response;
@@ -283,7 +284,7 @@ async function api(path, options = {}) {
     // CSRF 雙提交：Cookie 會話的所有變更請求都必須帶 X-CSRF-Token（規格 §4.2、§10）。
     // Basic/Bearer 請求帶了也不會被拒；沒有 Cookie（純 Basic 示範）時留空即可。
     const method = (options.method || "GET").toUpperCase();
-    const headers = { Accept: "application/json", ...options.headers };
+
     if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
       const csrf = readCookie("grantflow_csrf");
       if (csrf) headers["X-CSRF-Token"] = csrf;
@@ -2171,7 +2172,7 @@ function navigate(focus = true) {
   if (route.view === "mail") renderMail();
   else if (!state.listReady) {
     loading(route.view === "new" ? "新增申請" : "申請個案", "正在載入資助計劃和個案…");
-    if (!state.registryLoading) reloadRegistry();
+    reloadRegistry();
   } else if (route.view === "new") renderNew();
   else renderRegister();
   if (focus) content.focus();
@@ -2301,9 +2302,9 @@ function showLoginDialog() {
       document.querySelector("#login-backdrop")?.remove();
       await loadMe();
       notice(`已登入：${result.display_name}`, "ok");
-      navigate(false);
       state.listReady = false;
-      if (!state.registryLoading) reloadRegistry();
+      navigate(false);
+      if (!["list", "new"].includes(state.route.view)) reloadRegistry();
     } catch (error) {
       message.textContent = error.message || "登入失敗。";
       submit.disabled = false;
@@ -2337,7 +2338,7 @@ async function toggleAuth() {
   notice("已登出。Basic 瀏覽器快取可能仍有效，請關閉瀏覽器以完全登出。", "ok");
   state.listReady = false;
   navigate(false);
-  if (!state.registryLoading) reloadRegistry();
+  if (!["list", "new"].includes(state.route.view)) reloadRegistry();
 }
 
 async function loadMe() {
@@ -2368,5 +2369,5 @@ document.querySelector("#auth-toggle")?.addEventListener("click", toggleAuth);
 loadMe().finally(() => {
   if (state.redirecting) return;
   navigate(false);
-  if (!state.registryLoading) reloadRegistry();
+  if (!["list", "new"].includes(state.route.view)) reloadRegistry();
 });

@@ -500,10 +500,10 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
         expect(reviewer_page.get_by_text("個別評分")).to_be_visible()
         for name in ("Prof. Chan", "Dr. Lee", REVIEWERS[0]["display"], REVIEWERS[1]["display"]):
             expect(reviewer_page.get_by_role("cell", name=name).first).to_be_visible()
-        # 待辦事項只帶一次個案編號前綴（先前出現「[APP-…] [APP-…]」重複）
+        # 個案頁的 cleanTodo 會移除編號前綴，避免重複顯示。
         duplicate_prefix = re.compile(rf"\[{re.escape(APP_ID)}\]\s*\[{re.escape(APP_ID)}\]")
         expect(reviewer_page.get_by_text(duplicate_prefix)).to_have_count(0)
-        expect(reviewer_page.get_by_text(f"[{APP_ID}] 歸檔評審資料包與審計日誌",
+        expect(reviewer_page.get_by_text("歸檔評審資料包與審計日誌",
                                         exact=True)).to_be_visible()
 
         # operator 的頁面此時停在「通知與派發」分頁（已寄出），截圖標籤照實命名。
@@ -522,3 +522,31 @@ def test_grantflow_review_to_signed_decision(live_server, browser):
     finally:
         for context in contexts:
             context.close()
+
+def test_bearer_login(browser, live_server):
+    _, expect = PW
+    page = browser.new_page(extra_http_headers={"X-GrantFlow-Auth": "bearer"})
+    page.set_default_timeout(5000)
+    try:
+        with page.expect_response("**/api/auth/me") as anonymous:
+            page.goto(live_server["base_url"])
+        assert anonymous.value.status == 401
+        assert anonymous.value.headers["www-authenticate"].startswith("Bearer")
+        page.locator("#auth-toggle").click()
+        page.get_by_placeholder("賬號").fill("admin")
+        page.get_by_placeholder("口令").fill("e2e-bootstrap-pass")
+        with page.expect_response("**/api/auth/me") as me:
+            page.locator("#login-backdrop button.primary").click()
+        assert me.value.status == 200
+        expect(page.get_by_role("button", name="登出", exact=True)).to_be_visible()
+        expect(page.locator(".result-count")).to_be_visible()
+        requests = []
+        page.on("request", lambda req: requests.append(req.url))
+        page.reload()
+        expect(page.get_by_role("button", name="登出", exact=True)).to_be_visible()
+        expect(page.locator(".result-count")).to_be_visible()
+        assert sum(url.endswith("/api/cases") for url in requests) == 1
+        page.locator("#identity button").click()
+        expect(page.locator("#auth-toggle")).to_be_visible()
+    finally:
+        page.close()

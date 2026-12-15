@@ -236,6 +236,14 @@ OIDC_STATE_TTL_SECONDS = 600
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MIN_SESSION_SECRET = 32
 _WWW_AUTHENTICATE = {"WWW-Authenticate": 'Basic realm="GrantFlow", charset="UTF-8"'}
+
+
+def _auth_challenge(request: Request) -> dict[str, str]:
+    """Avoid a native Basic prompt for clients using the login form."""
+    if request.headers.get("x-grantflow-auth") == "bearer":
+        return {"WWW-Authenticate": 'Bearer realm="GrantFlow"'}
+    return _WWW_AUTHENTICATE
+
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _ANONYMOUS = Identity("anonymous", "匿名", "anonymous")
 
@@ -532,7 +540,7 @@ def _auth_guard(request: Request) -> Identity:
         except AuthError as exc:
             if _wants_html(request):
                 raise LoginRequired() from exc
-            raise HTTPException(401, str(exc), headers=_WWW_AUTHENTICATE) from exc
+            raise HTTPException(401, str(exc), headers=_auth_challenge(request)) from exc
         kind = ("bearer" if authorization and authorization.lower().startswith("bearer ")
                 else "basic")
 
@@ -565,7 +573,7 @@ def _require_identity(request: Request) -> Identity:
     """寫操作與導出強制已認證身份；操作者以服務端身分為準（前端自填 actor 不作授權/審計）。"""
     identity = getattr(request.state, "identity", None) or _auth_guard(request)
     if identity.account_id == "anonymous":
-        raise HTTPException(401, "請先登入。", headers=_WWW_AUTHENTICATE)
+        raise HTTPException(401, "請先登入。", headers=_auth_challenge(request))
     return identity
 
 
@@ -2042,7 +2050,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                 detail=("reason=account_disabled via=local"
                         if isinstance(exc, AccountDisabled)
                         else "reason=invalid_credentials via=local"))
-            raise HTTPException(401, str(exc), headers=_WWW_AUTHENTICATE) from exc
+            raise HTTPException(401, str(exc), headers=_auth_challenge(request)) from exc
         # 先審計再發 token：審計不可用時不可留下無留痕的登入會話（且無單一撤銷入口）。
         if not _audit_auth_event(request, "login_succeeded", actor_id=identity.account_id,
                                  actor_name=identity.display_name,
