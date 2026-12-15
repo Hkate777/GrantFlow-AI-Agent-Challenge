@@ -46,11 +46,13 @@ HK_TERMS: dict[str, str] = {
 # 香港標準寫法但 OpenCC s2hk 會誤轉的詞：比較前先正規化，避免誤報
 HK_SPELLING_ALLOWED: dict[str, str] = {
     "說明": "説明",
+    "說": "説",        # 香港用「說」，OpenCC s2hk 誤轉為異體「説」；單字覆蓋「說清楚」等
     "用戶": "用户",
     "客戶端": "客户端",
     "離群值": "離羣值",
     "脫敏": "脱敏",
     "守衛": "守衞",     # 香港用「衛」，OpenCC s2hk 誤轉為「衞」
+    "衛": "衞",        # 同上，單字覆蓋「衛生」等（簡體「卫」經 s2hk 仍轉「衛」不受影響）
 }
 
 ROOT = Path(__file__).resolve().parent.parent

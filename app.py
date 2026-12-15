@@ -439,14 +439,14 @@ def _oidc_failure(exc: OIDCError) -> tuple[int, str]:
     """把協議例外映射成固定訊息：可達性問題 503，驗證問題 401。"""
     text = str(exc)
     if "無法連線" in text or "HTTP 5" in text:
-        return 503, "身分提供者暫時無法連線，請稍後再試。"
+        return 503, "身份提供者暫時無法連線，請稍後再試。"
     return 401, "登入驗證失敗，請重新登入。"
 
 
 _LOGIN_ERRORS = {
-    "not_provisioned": "此機構帳號尚未開通，請聯絡系統管理員。",
+    "not_provisioned": "此機構賬號尚未開通，請聯絡系統管理員。",
     "invalid_state": "登入流程已逾時或狀態不符，請重新登入。",
-    "idp_unavailable": "身分提供者暫時無法連線，請稍後再試。",
+    "idp_unavailable": "身份提供者暫時無法連線，請稍後再試。",
     "denied": "登入未完成（機構未授權或已取消）。",
     "login_failed": "登入驗證失敗，請重新登入。",
 }
@@ -455,11 +455,11 @@ _LOGIN_ERRORS = {
 def _login_page(oidc_configured: bool, error: str | None) -> str:
     """最小登入頁：無外部資源、無內嵌腳本，錯誤訊息一律轉義（規格 §4.2）。"""
     if oidc_configured:
-        action = '<p><a href="/auth/oidc/login">使用機構帳號登入</a></p>'
+        action = '<p><a href="/auth/oidc/login">使用機構賬號登入</a></p>'
         note = "<p>本工作台由機構單一登入（OIDC）管理。</p>"
     else:
         action = ""
-        note = ("<p>尚未配置機構單一登入（OIDC）。本機模式請以本地帳號登入："
+        note = ("<p>尚未配置機構單一登入（OIDC）。本機模式請以本地賬號登入："
                 "API 客戶端使用 HTTP Basic，或於 <code>/api/auth/login</code> 取得工作階段。</p>")
     banner = ""
     if error:
@@ -1216,7 +1216,7 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                                   detail="reason=binding_conflict via=oidc")
                 return _clear_oidc_state(
                     _callback_error(request, 409,
-                                    "此機構帳號已綁定其他身份，請聯絡系統管理員。",
+                                    "此機構賬號已綁定其他身份，請聯絡系統管理員。",
                                     "login_failed"))
 
         session = sessions.create(account["id"], ttl_hours=session_ttl,
@@ -2106,8 +2106,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         saved = _save_grants(data.get("grants", data))
         return {"enabled": runtime.case_scope,
                 "grants": {key: sorted(value) for key, value in saved.items()},
-                "note": "授權表已保存；須以 GRANTFLOW_CASE_SCOPE=1 啟動才會過濾。"
-                        if not runtime.case_scope else "授權表已保存並生效。"}
+                "note": "授權表已儲存；須以 GRANTFLOW_CASE_SCOPE=1 啟動才會過濾。"
+                        if not runtime.case_scope else "授權表已儲存並生效。"}
 
     @api.post("/api/auth/disable")
     def auth_disable(request: Request, data: DisableInput,

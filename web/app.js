@@ -411,7 +411,7 @@ function viewTitle(title, detail = null, actions = null) {
   return el("header", "page-heading", el("div", "", el("h1", "", title), detail ? el("p", "lead", detail) : null), actions);
 }
 
-// 流程进度：让「整体流程自动化程度」一眼可见（收件→审查→评审→签发→通知→跟进）。
+// 流程進度：讓「整體流程自動化程度」一眼可見（收件→審查→評審→簽發→通知→跟進）。
 const STAGE_STEPS = [
   ["收件", null],
   ["審查", ["needs_materials", "needs_compliance", "needs_review"]],
@@ -474,7 +474,7 @@ function metricTiles(items) {
 
 function show(...nodes) {
   content.setAttribute("aria-busy", "false");
-  // replaceChildren 会把 null/undefined 字符串化成 "null"：先过滤，避免画面出现字面量。
+  // replaceChildren 會把 null/undefined 字符串化成 "null"：先過濾，避免畫面出現字面量。
   content.replaceChildren(...nodes.filter((node) => node !== null && node !== undefined));
 }
 
@@ -528,7 +528,7 @@ function registerRows(target, count) {
       // 而不是給一個按下去必定 403 的「新增申請」。
       target.replaceChildren(el("div", "empty-state", el("span", "empty-icon", icon("briefcase")),
         el("h2", "", "尚未加入任何計劃"),
-        el("p", "muted", "你的帳號尚未被授予任何資助計劃的存取權，請聯絡管理員加入計劃成員。")));
+        el("p", "muted", "你的賬號尚未被授予任何資助計劃的存取權，請聯絡管理員加入計劃成員。")));
       return;
     }
     const empty = !state.cases.length;
@@ -553,8 +553,8 @@ function registerRows(target, count) {
     target.replaceChildren(el("div", "empty-state", el("span", "empty-icon", icon("tray")),
       el("h2", "", scoped ? "目前沒有可見個案" : empty ? "登記冊未有個案" : "沒有符合條件的個案"),
       el("p", "muted", scoped
-        ? "若機構已啟用個案級授權，請確認本帳號已列入授權表或已獲指派個案；你無權查看的個案不會在此顯示。"
-        : empty ? "可用表單錄入一宗申請，或匯入一封已儲存的電郵。" : "請調整搜尋字詞或篩選條件。"), actions));
+        ? "若機構已啟用個案級授權，請確認本賬號已列入授權表或已獲指派個案；你無權查看的個案不會在此顯示。"
+        : empty ? "可用表單登記一宗申請，或匯入一封已儲存的電郵。" : "請調整搜尋字詞或篩選條件。"), actions));
     return;
   }
   const rows = records.map((record) => {
@@ -1617,7 +1617,7 @@ function renderNew() {
 
 function renderMail() {
   const message = input("file", "", { required: true, accept: ".eml,message/rfc822" });
-  const form = saveForm("電郵檔案", [field("選擇 .eml 檔案", message, "請從郵件程式儲存原始電郵為 .eml 檔案，匯入時會一併處理附件。")], {
+  const form = saveForm("電郵檔案", [field("選擇 .eml 檔案", message, "請從電郵程式儲存原始電郵為 .eml 檔案，匯入時會一併處理附件。")], {
     label: "匯入個案", success: "已匯入電郵個案。",
     submit: () => {
       const body = new FormData();
@@ -1955,7 +1955,7 @@ async function renderGrants() {
         ["個案級授權開關", data.enabled ? badge("已啟用", "success") : badge("未啟用", "warning")],
         ["目前模式", data.mode === "whitelist" ? badge("白名單", "info") : badge("指派或未設定", "info")],
       ]),
-      data.enabled ? null : messageBox("授權表已保存但未生效：須以 GRANTFLOW_CASE_SCOPE=1 啟動才會過濾個案。", "warning"),
+      data.enabled ? null : messageBox("授權表已儲存但未生效：須以 GRANTFLOW_CASE_SCOPE=1 啟動才會過濾個案。", "warning"),
       el("p", "hint", "此開關只控制白名單這一層；指派閘（未指派者讀不到個案）與盲評投影不受它影響。"),
       data.mode === "whitelist" ? null
         : el("p", "hint", "目前沒有任何白名單條目：個案可見性走指派模式（評審只見已指派且未迴避的個案）。")));
@@ -2049,7 +2049,7 @@ function grantsEditor(grants, cases, accounts) {
     try {
       const result = await jsonRequest("/api/access/grants", "PUT", { grants: payload });
       if (state.route !== activeRoute) return;
-      notice(result.note || "授權表已保存。", result.enabled ? "success" : "warning");
+      notice(result.note || "授權表已儲存。", result.enabled ? "success" : "warning");
       renderGrants();
     } catch (error) {
       errors.replaceChildren(messageBox(error.message, "error"));

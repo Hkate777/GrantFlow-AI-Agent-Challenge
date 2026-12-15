@@ -247,7 +247,7 @@ def test_login_page_without_oidc_explains_local_accounts(tmp_path):
     page = client.get("/login")
     assert page.status_code == 200
     assert "/auth/oidc/login" not in page.text
-    assert "本地帳號" in page.text
+    assert "本地賬號" in page.text
 
     # 未配置時 OIDC 端點不存在（不可用半套流程誤導使用者）。
     assert client.get("/auth/oidc/login", follow_redirects=False).status_code == 404
@@ -424,7 +424,7 @@ def test_unreachable_idp_returns_503_without_leaking_body(tmp_path, rsa_key):
     finally:
         http.close()
     assert response.status_code == 503
-    assert "身分提供者" in response.json()["detail"]
+    assert "身份提供者" in response.json()["detail"]
     assert "idp-unreachable" not in response.text
 
 
