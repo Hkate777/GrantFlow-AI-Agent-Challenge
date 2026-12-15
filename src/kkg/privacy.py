@@ -101,6 +101,10 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+# 以 16 個字母編碼原有的 40 位元摘要，避免佔位符被電話或金額規則再次遮蔽。
+_TOKEN_ALPHABET = str.maketrans("0123456789abcdef", "abcdefghijklmnop")
+
+
 class Redactor:
     """去識別化器：以HMAC式哈希生成穩定佔位符，映射只存於記憶體。"""
 
@@ -115,7 +119,7 @@ class Redactor:
     def _token(self, value: str, kind: str) -> str:
         if value not in self._map:
             digest = hashlib.sha256(f"{self.salt}:{kind}:{value}".encode()).hexdigest()[:10]
-            self._map[value] = f"[{kind.upper()}_{digest}]"
+            self._map[value] = f"[{kind.upper()}_{digest.translate(_TOKEN_ALPHABET)}]"
             self.report.counts[kind] = self.report.counts.get(kind, 0) + 1
             self.report.mask_count += 1
         return self._map[value]

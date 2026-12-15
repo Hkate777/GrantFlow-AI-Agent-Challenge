@@ -124,6 +124,18 @@ def test_new_regions_legal_keywords():
         assert any(kw in f.message for f in findings), (code, kw)
 
 
+def test_redaction_does_not_remask_generated_tokens():
+    from kkg.privacy import Redactor
+
+    # salt=20 的舊電郵摘要內有八位數字，會被電話規則再次遮蔽。
+    redactor = Redactor(salt="20", mask_amounts=True)
+    raw = "owner@example.com 91234567"
+    safe = redactor.redact(raw)
+    assert "owner@example.com" not in safe and "91234567" not in safe
+    assert redactor.restore(safe) == raw
+    assert redactor.report.counts == {"email": 1, "phone": 1}
+
+
 def test_privacy_redaction_before_llm():
     """送LLM前必須已去識別化：原始電郵/電話/身份證不出現在LLM收到的文本中。"""
     from kkg.privacy import Redactor, scan_sensitive
