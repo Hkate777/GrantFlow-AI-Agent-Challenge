@@ -229,6 +229,9 @@ python cli.py --region CN    # 中國內地（簡體，個人信息保護法／�
 | `GRANTFLOW_PUBLIC_ORIGINS` | 額外允許的寫入 Origin，留空即只容許同源 | 空 |
 | `GRANTFLOW_ENFORCE_IDENTITY` | 單機也啟用完整身份綁定（停用弱口令賬號、收窄批量評分通道） | `false` |
 | `GRANTFLOW_CASE_SCOPE` | 啟用個案級可見性骨架（讀寫均過濾；授權表或評委指派限制）；預設關閉，部署時須設為 `1` 才生效 | `false` |
+| `GRANTFLOW_LOGIN_VERIFY` | 異地登入二次驗證：`off`（預設，不中斷演示）／`new_location`（僅已知公網地點切換時發 OTP）／`always`（每次登入皆挑戰） | `off` |
+| `GRANTFLOW_GEOIP_DB` | 可選離線 GeoIP 庫路徑；缺失時地點粗判（loopback=local／私網=private／公網前綴），不裝庫也能跑 | 空 |
+| `GRANTFLOW_IP_BLACKLIST` | 可選 IP／CIDR 黑名單（逗號分隔），命中在風險評分加 50 分並寫審計 | 空 |
 
 防護要點：
 
@@ -237,6 +240,7 @@ python cli.py --region CN    # 中國內地（簡體，個人信息保護法／�
 - **來源約束**：Host 白名單、寫入的 Origin 同源檢查、可選 CIDR 白名單、請求大小上限，配合 CSP、X-Frame-Options、Referrer-Policy、HSTS 等安全響應頭。
 - **代理感知**：只有在 `GRANTFLOW_TRUST_PROXY=true` 時才讀取 `X-Forwarded-For` 的最右值；直接對外服務時一律以 TCP 對端為準，防止偽造標頭繞過封鎖。
 - **持久化與重啟**： SQLite 資料庫與驗證資料庫同置於掛載目錄，容器或機器重啟後個案、帳號與工作階段設定保持一致。
+- **異地登入二次驗證（`GRANTFLOW_LOGIN_VERIFY`）**：`off` 時保持原有登入流程（演示不被驗證碼打斷）。設為 `new_location` 時，若同一賬號由已知公網地點切換到另一地點，口令正確也先回 `202` 並寄一次性驗證碼到賬號電郵，驗證通過才發正式 token；`always` 則每次挑戰。本地口令與 OIDC 兩條路徑都經過此閘門，OIDC 的 `email_verified` 只證明郵件歸屬、不替代地點挑戰。IP 與 OTP 只存哈希（SHA-256 前 16 位／與 token 綁定的摘要），明文只在判定時短暫存在內存、不落庫；回環地址一律 `local` 不挑戰。暴力猜測由 6 位 OTP、高熵 challenge token、5 次鎖定與重發冷卻期攔截；寄信失敗或賬號無電郵一律 fail-closed 回 `503`，絕不降級放行。 challenge token 不是憑證，不能以它訪問任何 API。答辯示範：先以管理者在 `auth.sqlite3` 為賬號登記 `email`，啟動時設 `GRANTFLOW_LOGIN_VERIFY=new_location`，用不同公網 IP 登入即可看到 OTP 對話框；詳細步驟見 `docs/deployment.md`。
 
 > 正式對外必須啟用 HTTPS（平台強制或反向代理），停用演示帳號，並把 `GRANTFLOW_ALLOWED_HOSTS` 設為實際域名；若服務對象固定，建議同時設定 `GRANTFLOW_ALLOWED_CIDRS`。本機模式（`python app.py` 預設）不適合真實評審，前端與本文件均已標明。詳細選項與事故處理見 `docs/deployment.md`。
 

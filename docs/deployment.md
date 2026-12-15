@@ -60,6 +60,9 @@
 | `GRANTFLOW_NOTICE_BACKOFF_CAP` | 重試退避上限（秒） | `3600` |
 | `GRANTFLOW_NOTICE_SEND_TIMEOUT` | 判定 `sending` 逾時的秒數；逾時由下一輪回收並算一次嘗試 | `120` |
 | `GRANTFLOW_CASE_SCOPE` | 設為 `1` 才啟用個案級授權（讀寫皆過濾）；不設則授權表等於未啟用 | `false` |
+| `GRANTFLOW_LOGIN_VERIFY` | 異地登入二次驗證：`off`（預設）／`new_location`（僅異地挑戰）／`always`（每次挑戰） | `off` |
+| `GRANTFLOW_GEOIP_DB` | 可選離線 GeoIP 庫路徑；缺庫時粗判（loopback／私網／公網前綴），不影響 OTP 挑戰 | 空 |
+| `GRANTFLOW_IP_BLACKLIST` | 可選 IP／CIDR 黑名單（逗號分隔），命中在風險分加 50 並寫審計 | 空 |
 
 數值變數會被夾在合理範圍內，例如連線埠限制在 1 至 65535、worker 間隔下限 0.1 秒、嘗試次數下限 1、逾時下限 1 秒、退避不為負。非數字或非有限值（`inf`／`nan`）不是合法設定：worker 的間隔／次數／退避／逾時會回退到預設值（且只在 `GRANTFLOW_WORKER` 啟用時才解析，停用 worker 不會因這些變數打錯而啟動失敗）；SMTP 的 `GRANTFLOW_SMTP_PORT`／`GRANTFLOW_SMTP_TIMEOUT` 在遠端模式仍會令啟動失敗（超範圍值先夾緊、不中止），本機模式則回落 `file` 並在日誌說明。
 
@@ -74,6 +77,18 @@
 **遠端模式設定錯誤會啟動即失敗**：`GRANTFLOW_HOST` 非 loopback（即遠端／容器部署）時，若要求 smtp 但 `GRANTFLOW_OUTBOUND` 未設、缺 host／from，或 `_PORT`／`_TIMEOUT` 無法解析，`create_app` 會直接拋出 `ValueError` 而不啟動——避免「以為已對外寄信」。本機模式則回落 file transport，並在啟動日誌逐行印出原因。
 
 outbox 目錄含申請人電郵與結果正文（明文 PII）：部署時請把 `GRANTFLOW_OUTBOX_DIR` 指到只有服務賬號可讀寫的位置，納入備份與保留政策，**不要**放在公開靜態目錄或版本庫內。多實例部署時，只在一個實例設 `GRANTFLOW_WORKER=1`，其餘設 `0`——同一列不會被同時寄出（領取為條件式更新），但多個 worker 只會加重 SQLite 寫鎖競爭，且崩潰回收要等 `GRANTFLOW_NOTICE_SEND_TIMEOUT`。投遞語義是「至少一次」：寄送途中崩潰或逾時回收後重試，收件人可能收到重複通知；退信（DSN）不會自動回流，須由操作員在佇列頁「登記退信」後再「重送」。
+
+## 二之一之二、異地登入二次驗證（郵件 OTP）
+
+`GRANTFLOW_LOGIN_VERIFY` 預設 `off`，原有登入與演示流程完全不變。要在答辯現場展示安全能力，按以下步驟開啟：
+
+1. **給賬號登記電郵**：OTP 寄到 `accounts.email`。以管理員在本機執行：
+   `python -c "from kkg.auth import AuthStore; AuthStore('output/auth.sqlite3').set_oidc_binding('admin', email='you@example.com')"`（路徑改為實際驗證庫）。沒有電郵的賬號在挑戰模式下一律 fail-closed 回 `503`，不靜默放行。
+2. **設定寄信**：沿用通知寄送的 transport（預設 `file`，OTP 只寫入 outbox 的 `.eml`，適合離線演示）。要真寄 SMTP 須同時設 `GRANTFLOW_NOTICE_TRANSPORT=smtp`、`GRANTFLOW_OUTBOUND=1`、`GRANTFLOW_SMTP_HOST`、`GRANTFLOW_NOTICE_FROM`。**寄信失敗一律回 `503`，絕不直接放行**。
+3. **啟動**：`GRANTFLOW_LOGIN_VERIFY=new_location python app.py`（或 OIDC 遠端部署）。以管理員先用一個公網 IP 登入建立基線，再換另一公網 IP 登入：口令正確仍回 `202`，前端彈出驗證碼對話框，輸入電郵內的 6 位碼後才拿到正式 token。
+4. **後台分流**：`always` 模式每次登入都挑戰；`new_location` 只在「已知公網地點切換」時挑戰，回環（本機開發）與私網一律不挑戰，避免演示誤報。OIDC 回調同樣接入，`email_verified` 只證明郵件歸屬、不替代地點挑戰。
+
+**私隱與暴力防護**：IP 存 SHA-256 前 16 位（以 session secret 加鹽）、OTP 存與 challenge token 綁定的摘要，明文只在判定時短暫存在內存、不落庫。challenge token 是高熵隨機值且**不是憑證**，不能以它訪問任何 API；驗證碼錯 5 次即鎖定；重發有 30 秒冷卻期；已消費的挑戰重放回 `401`。異地事件 `login_new_location`、挑戰簽發／失敗／寄信失敗都寫入審計鏈，詳情只含哈希與地點標籤，不含明文 IP、口令或 OTP。風險評分（異地 +40、非辦公時段 +10、黑名單 +50）寫入審計詳情供評審展示。
 
 ## 二之二、機構單一登入（OIDC）與工作階段
 

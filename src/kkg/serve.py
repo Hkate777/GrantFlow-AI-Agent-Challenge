@@ -57,6 +57,9 @@ class RuntimeConfig:
     enforce_identity: bool = False
     # 個案級可見性骨架：預設關閉以相容既有資料；啟用後按授權表/指派限制可見個案。
     case_scope: bool = False
+    # 異地登入二次驗證：off（預設）/ new_location（僅異地挑戰）/ always（每次挑戰）。
+    # 預設 off 是刻意選擇：比賽演示流程不能被驗證碼卡住；見 README 現場開啟方法。
+    login_verify: str = "off"
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
@@ -76,6 +79,8 @@ class RuntimeConfig:
             https_only=_env_bool("GRANTFLOW_HTTPS_ONLY"),
             enforce_identity=_env_bool("GRANTFLOW_ENFORCE_IDENTITY"),
             case_scope=_env_bool("GRANTFLOW_CASE_SCOPE"),
+            login_verify=(os.environ.get("GRANTFLOW_LOGIN_VERIFY", cls.login_verify)
+                          .strip().casefold() or cls.login_verify),
         )
 
     @property

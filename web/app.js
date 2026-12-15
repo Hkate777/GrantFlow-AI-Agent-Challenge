@@ -2308,6 +2308,11 @@ function showLoginDialog() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: username.value.trim(), password: password.value }),
       });
+      // 異地登入：202 回傳挑戰 token（不是憑證），改彈 OTP 對話框，不建本機會話。
+      if (result && result.challenge_token) {
+        showChallengeDialog(result.challenge_token, { expiresIn: result.expires_in });
+        return;
+      }
       setSessionToken(result.token);
       document.querySelector("#login-backdrop")?.remove();
       await loadMe();
@@ -2351,6 +2356,88 @@ async function toggleAuth() {
   if (!["list", "new"].includes(state.route.view)) reloadRegistry();
 }
 
+// ---------- 異地登入的 OTP 挑戰對話框（本地口令 202 與 OIDC challenge 參數共用） ----------
+// challenge_token 不是憑證：只存於本函式的區域變數，絕不寫入 sessionStorage。
+function showChallengeDialog(token, { expiresIn = 600 } = {}) {
+  document.querySelector("#login-backdrop")?.remove();
+  const otp = el("input");
+  otp.type = "text";
+  otp.inputMode = "numeric";
+  otp.autocomplete = "one-time-code";
+  otp.placeholder = "六位驗證碼";
+  otp.maxLength = 6;
+  const message = el("p", "message", `驗證碼已寄至你的電郵，${Math.round(expiresIn / 60)} 分鐘內有效。`);
+  const resend = button("重發驗證碼", async () => {
+    resend.disabled = true;
+    try {
+      const result = await api("/api/auth/login/resend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ challenge_token: token }),
+      });
+      message.textContent = "驗證碼已重發；請查看電郵。";
+      otp.value = "";
+      setTimeout(() => { resend.disabled = false; }, 30000);
+    } catch (error) {
+      message.textContent = error.message || "暫時無法重發，請稍後再試。";
+      resend.disabled = false;
+    }
+  });
+  const submit = button("驗證並登入", async () => {
+    submit.disabled = true;
+    message.textContent = "正在驗證…";
+    try {
+      const result = await api("/api/auth/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ challenge_token: token, otp: otp.value.trim() }),
+      });
+      setSessionToken(result.token);
+      document.querySelector("#login-backdrop")?.remove();
+      cleanChallengeParam();
+      state.listReady = false;
+      await loadMe();
+      notice(`已登入：${result.display_name}`, "success");
+      navigate(false);
+      if (!["list", "new"].includes(state.route.view)) reloadRegistry();
+    } catch (error) {
+      message.textContent = error.message || "驗證失敗，請重試。";
+      submit.disabled = false;
+    }
+  }, "primary");
+  const cancel = button("取消", () => {
+    document.querySelector("#login-backdrop")?.remove();
+    cleanChallengeParam();
+  });
+  const form = el("div", "login-card",
+    el("h2", "", "異地登入驗證"),
+    el("div", "stack",
+      field("驗證碼", otp, "如未收到電郵，可重發驗證碼。"), message,
+      el("div", "row", submit, resend, cancel)));
+  form.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") submit.click();
+  });
+  const backdrop = el("div", "login-backdrop", form);
+  backdrop.id = "login-backdrop";
+  document.body.append(backdrop);
+  otp.focus();
+}
+
+function cleanChallengeParam() {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("challenge")) return;
+    url.searchParams.delete("challenge");
+    window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+  } catch { /* URL API 不可用時保留原狀 */ }
+}
+
+function pendingChallenge() {
+  try {
+    return new URL(window.location.href).searchParams.get("challenge") || "";
+  } catch { return ""; }
+}
+
 async function loadMe() {
   // P1-04：取得登入角色以顯隱界面；取得失敗（未登入/舊後端）時保持原有界面，服務端仍為硬閘。
   try {
@@ -2377,6 +2464,12 @@ async function loadMe() {
 document.querySelector("#auth-toggle")?.addEventListener("click", toggleAuth);
 
 loadMe().finally(() => {
+  // OIDC 異地挑戰：回調導向 /login?challenge=<token>，前端接手 OTP 對話框。
+  const challenge = pendingChallenge();
+  if (challenge) {
+    showChallengeDialog(challenge);
+    return;
+  }
   if (state.redirecting) return;
   navigate(false);
   if (!["list", "new"].includes(state.route.view)) reloadRegistry();

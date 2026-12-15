@@ -43,6 +43,11 @@ from kkg.auth import (PLAN_ROLES, AccountDisabled, AuthError, AuthStore, Forbidd
 from kkg.delivery import DeliveryWorker, MissingNotification, ensure_schema
 from kkg.guard import review_output, scan_prompt_injection
 from kkg.llm import MockLLM, get_llm
+from kkg.login_guard import (DEFAULT_TTL_SECONDS, ChallengeError, LoginChallengeStore,
+                             decide as _decide, hash_ip as _hash_ip,
+                             is_remote as _is_remote, normalize_mode as _normalize_mode,
+                             region_of as _region_of)
+from kkg.notice import EMAIL as _EMAIL_RE
 from kkg.models import Finding, FindingType, Milestone, ReviewScore, Severity, identity_key
 from kkg.notice import env_number, select_transport
 from kkg.oidc import OIDCClient, OIDCConfig, OIDCError, new_state, pkce_pair
@@ -122,6 +127,17 @@ class SecurityScanInput(Input):
 class LoginInput(Input):
     username: str = Field(max_length=120)
     password: str = Field(max_length=200)
+
+
+class LoginVerifyInput(Input):
+    """異地挑戰的 OTP 校驗入參；challenge_token 不是憑證，僅一次性換取會話。"""
+    challenge_token: str = Field(min_length=1, max_length=200)
+    otp: str = Field(min_length=1, max_length=32)
+
+
+class ResendInput(Input):
+    """重發驗證碼入參；僅攜帶 challenge_token（不是憑證）。"""
+    challenge_token: str = Field(min_length=1, max_length=200)
 
 
 class DisableInput(Input):
@@ -264,6 +280,10 @@ def _public_path(path: str, runtime: RuntimeConfig) -> bool:
     if path.startswith("/static"):
         return True
     if path in {"/auth/oidc/login", "/auth/oidc/callback"}:
+        return True
+    # P1：挑戰驗證端點必須匿名可達（此時尚未發正式 token）。暴力猜測由
+    # 6 位 OTP、高熵 challenge_token 與 5 次鎖定三道閘門攔截，不靠會話保護。
+    if path in {"/api/auth/login/verify", "/api/auth/login/resend"}:
         return True
     return path == "/api/auth/login" and (not runtime.remote_access
                                           or _allow_local_login())
@@ -478,13 +498,20 @@ def _login_page(oidc_configured: bool, error: str | None) -> str:
 
 
 def _audit_auth_event(request: Request, action: str, *, actor_id: str = "",
-                      actor_name: str = "", subject: str = "", detail: str = "") -> bool:
+                      actor_name: str = "", subject: str = "", detail: str = "",
+                      ip_hash: str = "", region: str = "") -> bool:
     """在個案庫的寫事務內追加認證審計（規格 §6、§10）。
 
     成功路徑必須檢查回傳值：審計寫入失敗時整個操作不可被當成成功（登入流程會
     撤銷剛建立的會話並回 503）。拒絕事件（csrf_denied／access_denied）仍以拒絕
     為主，不因審計不可用而放行或改寫狀態碼。
+
+    ``ip_hash``／``region`` 是**已脫敏**的摘要與地點標籤（見 ``_login_ip_context``）；
+    本函式與審計表都不碰明文 IP，呼叫方須在傳入前把明文丟棄。
     """
+    if ip_hash or region:
+        summary = f" ip={ip_hash}" + (f" region={region}" if region else "")
+        detail = f"{detail}{summary}" if detail else summary.strip()
     try:
         with request.app.state.workspace.store.transaction(write=True) as connection:
             audit_std.append(connection, actor_id=actor_id, actor_name=actor_name,
@@ -495,6 +522,83 @@ def _audit_auth_event(request: Request, action: str, *, actor_id: str = "",
         # 只記錄例外類型：SQL 訊息可能含表名或參數，不進日誌/回應。
         print(f"[auth] 審計寫入失敗（{action}）：{type(exc).__name__}")
         return False
+
+
+def _login_ip_context(request: Request) -> tuple[str, str]:
+    """把請求的客戶端 IP 即時轉成 (ip_hash, region)；明文只在函式返回前存在。
+
+    salt 用部署的 ``session_secret``：同一部署摘要穩定可比對，不同部署不可交叉；
+    loopback／無法判定一律 region=local／unknown，由 ``is_remote`` 判斷不誤報。
+    """
+    runtime: RuntimeConfig = request.app.state.runtime
+    address = client_ip(request, trust_proxy=runtime.trust_proxy)
+    salt = request.app.state.session_secret
+    ip_hash = _hash_ip(address, salt)
+    return ip_hash, _region_of(address)["region"]
+
+
+_REGION_RE = re.compile(r"region=([^\s]+)")
+
+
+def _last_success_region(request: Request, account_id: str) -> str:
+    """取該賬號最近一次 ``login_succeeded`` 的地點標籤，作為異地判定基線。
+
+    失敗登入不寫 login_succeeded，因此不會污染基線。讀取失敗（新庫／審計不可用）
+    一律回空字串——``is_remote`` 對空值回 False，安全降級為「不挑戰」。
+    """
+    try:
+        with request.app.state.workspace.store.transaction(write=False) as connection:
+            rows = connection.execute(
+                "SELECT detail FROM audit_events WHERE action='login_succeeded'"
+                " AND subject=? ORDER BY seq DESC LIMIT 1", (account_id,)).fetchall()
+    except (sqlite3.Error, ValueError):
+        return ""
+    if not rows:
+        return ""
+    # CaseStore 連線的 row_factory 是 tuple（非 sqlite3.Row），detail 在第 0 欄。
+    detail = rows[0][0] or ""
+    match = _REGION_RE.search(detail)
+    return match.group(1) if match else ""
+
+
+def _record_location_change(request: Request, account_id: str, display: str,
+                            ip_hash: str, region: str, previous: str) -> None:
+    """若地點由已知公網標籤變成另一已知標籤，追加 ``login_new_location`` 審計。
+
+    此事件只告警、不阻斷登入；detail 只記 hash 與地點標籤，絕不記明文 IP。
+    """
+    if not _is_remote(previous, region):
+        return
+    _audit_auth_event(
+        request, "login_new_location", actor_id=account_id, actor_name=display,
+        subject=account_id,
+        detail=f"from_region={previous} to_region={region} from_ip_hash={ip_hash}")
+
+
+def _send_otp_mail(transport, email: str, otp: str, region: str, *, notice_id: str,
+                   from_address: str) -> str | None:
+    """寄送一次性驗證碼；成功回 ``None``，失敗回原因代號（供審計，不含 OTP／明文 IP）。
+
+    收件地址強制過 ``notice.EMAIL`` 正則——畸形地址在寄送前就 fail-closed。
+    郵件內文只有驗證碼、有效期與地點標籤，絕不含口令、challenge token 或完整 IP。
+    """
+    if not email or not _EMAIL_RE.match(email):
+        return "invalid_recipient"
+    body = (f"你的 GrantFlow 登入驗證碼為 {otp}。\n"
+            f"有效期 {DEFAULT_TTL_SECONDS // 60} 分鐘；登入地點標籤：{region or 'unknown'}。\n"
+            "如非本人操作，請忽略此郵件並聯絡系統管理員。")
+    notification = {
+        "id": notice_id,
+        "recipients_json": json.dumps([{"kind": "applicant", "address": email}]),
+        "subject": "GrantFlow 登入驗證碼",
+        "body": body,
+    }
+    try:
+        result = transport.send(notification, from_address)
+    except Exception:
+        # 發信實作的任何例外都視為失敗（fail-closed），只回類型不回訊息。
+        return "transport_error"
+    return None if result.outcome == "sent" else f"transport_{result.outcome}"
 
 
 def _cookie_identity(request: Request) -> Identity | None:
@@ -770,7 +874,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                runtime: RuntimeConfig | None = None,
                start_worker: bool | None = None,
                oidc_client: OIDCClient | None = None,
-               session_secret: str | None = None) -> FastAPI:
+               session_secret: str | None = None,
+               notice_transport=None) -> FastAPI:
     database = database or os.environ.get("GRANTFLOW_DB") or BASE / "output/grantflow.sqlite3"
     runtime = runtime or RuntimeConfig.from_env()
     auth_store = AuthStore(Path(database).parent / "auth.sqlite3")
@@ -778,6 +883,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     # 本機模式才允許隨機進程密鑰（含明確警示）。
     resolved_secret = _resolve_session_secret(session_secret, runtime)
     sessions = WebSessionStore(Path(database).parent / "auth.sqlite3")
+    # P1：郵件 OTP 挑戰與登入會話同一個 auth 庫；token/OTP 只存哈希，明文不下盤。
+    challenge_store = LoginChallengeStore(Path(database).parent / "auth.sqlite3")
     oidc = oidc_client if oidc_client is not None else _oidc_client_from_env(runtime)
     auth_environment = dict(os.environ)
     session_ttl, _ = env_number(auth_environment, "GRANTFLOW_SESSION_ABSOLUTE_HOURS",
@@ -815,8 +922,12 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     # 通知傳送端只解析一次：lifespan 的 worker 與端點共用同一實例。
     outbox_dir = Path(os.environ.get("GRANTFLOW_OUTBOX_DIR")
                       or (Path(database).parent / "outbox"))
-    transport, transport_notes = select_transport(
-        dict(os.environ), remote_access=runtime.remote_access, outbox_dir=outbox_dir)
+    if notice_transport is not None:
+        # 測試／特殊部署注入：OTP 郵件與通知後台共用同一 transport 實例。
+        transport, transport_notes = notice_transport, []
+    else:
+        transport, transport_notes = select_transport(
+            dict(os.environ), remote_access=runtime.remote_access, outbox_dir=outbox_dir)
     # 回落或停用的原因不再默默丟棄：啟動時逐行提示，避免「以為已寄出」。
     for note in transport_notes:
         print(f"[notice] {note}")
@@ -954,6 +1065,9 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     api.state.oidc = oidc                    # Task 5：機構單一登入客戶端（未配置為 None）
     api.state.sessions = sessions            # Task 4 的 Web 會話存儲
     api.state.session_secret = resolved_secret
+    # P1：OTP 挑戰儲存與發信 transport 供兩個登入端點共用（測試可注入 transport）。
+    api.state.challenges = challenge_store
+    api.state.notice_transport = transport
     # HTTPS 或遠端模式一律標記 Secure（規格 §4.2）；本機 demo 的 http 不標記。
     secure_cookies = runtime.remote_access or runtime.https_only
     limiter = RateLimiter(runtime.rate_per_minute)
@@ -1219,14 +1333,51 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                                     "此機構賬號已綁定其他身份，請聯絡系統管理員。",
                                     "login_failed"))
 
+        ip_hash, region = _login_ip_context(request)
+        previous = _last_success_region(request, account["id"])
+        ip_plain = client_ip(request, trust_proxy=runtime.trust_proxy)
+        decision = _decide(previous, region, runtime.login_verify, ip=ip_plain)
+        if decision["need_challenge"]:
+            # P1：OIDC 的 email_verified 只證明郵件歸屬，不替代地點挑戰。
+            # 挑戰時不建 Cookie 會話，改導向登入頁的 OTP 對話框（前端讀 challenge 參數）。
+            challenge_email = auth_store.account_email(account["id"]) or (
+                email if isinstance(email, str) else "")
+            token, otp = challenge_store.create(account["id"], ip_hash=ip_hash, region=region)
+            note = (f"via=oidc risk={decision['risk_score']}"
+                    f" reasons={','.join(decision['reasons']) or 'none'}")
+            failure = _send_otp_mail(
+                transport, challenge_email, otp, region,
+                notice_id=f"otp-{secrets.token_hex(8)}",
+                from_address=os.environ.get("GRANTFLOW_NOTICE_FROM", ""))
+            if failure is not None:
+                challenge_store.void(token)
+                _audit_auth_event(request, "login_challenge_mail_failed",
+                                  actor_id=account["id"], subject=account["id"],
+                                  detail=f"reason={failure} {note}",
+                                  ip_hash=ip_hash, region=region)
+                return _clear_oidc_state(_json_status(503, "驗證碼郵件寄送失敗，請稍後再試。"))
+            if not _audit_auth_event(request, "login_challenge_issued",
+                                     actor_id=account["id"], subject=account["id"],
+                                     detail=note, ip_hash=ip_hash, region=region):
+                challenge_store.void(token)
+                return _clear_oidc_state(_json_status(503, "登入記錄失敗，請稍後再試。"))
+            response = RedirectResponse(
+                f"/login?challenge={token}", status_code=302)
+            response.headers["Cache-Control"] = "no-store"
+            return _clear_oidc_state(response)
         session = sessions.create(account["id"], ttl_hours=session_ttl,
-                                  idle_hours=session_idle)
+                                  idle_hours=session_idle,
+                                  ip_hash=ip_hash, region=region)
         if not _audit_auth_event(request, "login_succeeded", actor_id=account["id"],
                                  actor_name=account.get("display_name") or account["id"],
-                                 subject=account["id"], detail="via=oidc"):
+                                 subject=account["id"], detail="via=oidc",
+                                 ip_hash=ip_hash, region=region):
             # 審計不可用時不可留下無留痕的登入會話（Task 4 的交易補償契約）。
             sessions.revoke(session["token"])
             return _clear_oidc_state(_json_status(503, "登入記錄失敗，請稍後再試。"))
+        _record_location_change(request, account["id"],
+                                account.get("display_name") or account["id"],
+                                ip_hash, region, previous)
 
         response = RedirectResponse("/", status_code=302)
         max_age = int(session_ttl * 3600)
@@ -2042,6 +2193,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         """
         if api.state.runtime.remote_access and not _allow_local_login():
             raise HTTPException(403, "遠端部署僅支援機構單一登入（OIDC）。")
+        # P0：明文 IP 只在 _login_ip_context 內短暫存在，這裡只拿已脫敏摘要。
+        ip_hash, region = _login_ip_context(request)
         try:
             identity = auth_store.verify_login(data.username, data.password)
         except AuthError as exc:
@@ -2049,18 +2202,132 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                 request, "login_denied",
                 detail=("reason=account_disabled via=local"
                         if isinstance(exc, AccountDisabled)
-                        else "reason=invalid_credentials via=local"))
+                        else "reason=invalid_credentials via=local"),
+                ip_hash=ip_hash, region=region)
             raise HTTPException(401, str(exc), headers=_auth_challenge(request)) from exc
+        previous = _last_success_region(request, identity.account_id)
+        # P1：明文 IP 只在此即時參與黑名單評分，用完即棄、不入庫、不進回應。
+        ip_plain = client_ip(request, trust_proxy=runtime.trust_proxy)
+        decision = _decide(previous, region, runtime.login_verify, ip=ip_plain)
+        risk_note = (f"risk={decision['risk_score']}"
+                     f" reasons={','.join(decision['reasons']) or 'none'}"
+                     f" mode={decision['mode']}")
+        if decision["need_challenge"]:
+            # 挑戰分支：口令正確也不立即發 token；先發 OTP 郵件，失敗即 fail-closed。
+            return _issue_login_challenge(
+                request, identity.account_id, identity.display_name,
+                ip_hash=ip_hash, region=region, decision=decision, note=risk_note)
         # 先審計再發 token：審計不可用時不可留下無留痕的登入會話（且無單一撤銷入口）。
         if not _audit_auth_event(request, "login_succeeded", actor_id=identity.account_id,
                                  actor_name=identity.display_name,
-                                 subject=identity.account_id, detail="via=local"):
+                                 subject=identity.account_id, detail=f"via=local {risk_note}",
+                                 ip_hash=ip_hash, region=region):
             raise HTTPException(503, "登入記錄失敗，請稍後再試。")
-        token = auth_store.create_session(identity)
+        _record_location_change(request, identity.account_id, identity.display_name,
+                                ip_hash, region, previous)
+        token = auth_store.create_session(identity, ip_hash=ip_hash, region=region)
         from kkg.auth import SESSION_TTL_HOURS
         return {"token": token, "account_id": identity.account_id,
                 "display_name": identity.display_name, "role": identity.role,
                 "expires_in_hours": SESSION_TTL_HOURS}
+
+    def _issue_login_challenge(request: Request, account_id: str, display_name: str, *,
+                               ip_hash: str, region: str, decision: dict, note: str):
+        """建立一次性挑戰並寄發 OTP；不發正式 token、不建會話。
+
+        收件地址缺失（空電郵）或發信失敗一律回 503，絕不放行；challenge token 與
+        OTP 明文只回傳一次，庫中只存哈希。審計 detail 記風險評分摘要與原因，不含 OTP。
+        """
+        email = auth_store.account_email(account_id)
+        if not email:
+            _audit_auth_event(request, "login_challenge_mail_failed", actor_id=account_id,
+                              actor_name=display_name, subject=account_id,
+                              detail=f"reason=missing_email {note}",
+                              ip_hash=ip_hash, region=region)
+            raise HTTPException(503, "未能寄送登入驗證碼：賬號未登記電郵，請聯絡管理員。")
+        token, otp = challenge_store.create(
+            account_id, ip_hash=ip_hash, region=region)
+        notice_id = f"otp-{secrets.token_hex(8)}"
+        failure = _send_otp_mail(
+            api.state.notice_transport, email, otp, region,
+            notice_id=notice_id,
+            from_address=os.environ.get("GRANTFLOW_NOTICE_FROM", ""))
+        if failure is not None:
+            challenge_store.void(token)
+            _audit_auth_event(request, "login_challenge_mail_failed", actor_id=account_id,
+                              actor_name=display_name, subject=account_id,
+                              detail=f"reason={failure} {note}",
+                              ip_hash=ip_hash, region=region)
+            raise HTTPException(503, "驗證碼郵件寄送失敗，請稍後再試。")
+        if not _audit_auth_event(request, "login_challenge_issued", actor_id=account_id,
+                                 actor_name=display_name, subject=account_id,
+                                 detail=note, ip_hash=ip_hash, region=region):
+            challenge_store.void(token)
+            raise HTTPException(503, "登入記錄失敗，請稍後再試。")
+        return JSONResponse(status_code=202, content={
+            "challenge_token": token, "expires_in": DEFAULT_TTL_SECONDS})
+
+    @api.post("/api/auth/login/verify")
+    def login_verify(request: Request, data: LoginVerifyInput):
+        """異地挑戰的第二道關卡：核驗 OTP 後才建立正式會話並發 token。
+
+        ``challenge_token`` 不是憑證，校驗成功即以原子更新單次消費；失敗累加
+        attempts 並寫審計（只記原因與次數，絕不記 OTP）。成功時把挑戰時的
+        ip_hash／region 帶入會話，防止「驗證 A 地、使用 B 地」錯位。
+        """
+        try:
+            result = challenge_store.verify(data.challenge_token, data.otp)
+        except ChallengeError as exc:
+            _audit_auth_event(
+                request, "login_challenge_failed",
+                actor_id=challenge_store.account_of(data.challenge_token),
+                detail=f"reason={exc} attempts={challenge_store.fail_count(data.challenge_token)}")
+            raise HTTPException(401, "驗證碼錯誤、已過期或已失效。") from exc
+        identity = auth_store.identity_for_account(result["account_id"])
+        if identity is None:
+            raise HTTPException(401, "驗證失敗，請重新登入。")
+        if not _audit_auth_event(
+                request, "login_succeeded", actor_id=identity.account_id,
+                actor_name=identity.display_name, subject=identity.account_id,
+                detail="via=otp", ip_hash=result["ip_hash"], region=result["region"]):
+            raise HTTPException(503, "登入記錄失敗，請稍後再試。")
+        token = auth_store.create_session(
+            identity, ip_hash=result["ip_hash"], region=result["region"])
+        from kkg.auth import SESSION_TTL_HOURS
+        return {"token": token, "account_id": identity.account_id,
+                "display_name": identity.display_name, "role": identity.role,
+                "expires_in_hours": SESSION_TTL_HOURS}
+
+    @api.post("/api/auth/login/resend")
+    def login_resend(request: Request, data: ResendInput):
+        """重發驗證碼：同一 challenge 換新 OTP，重置重試次數，受冷卻期限流。
+
+        仍以 fail-closed 處理發信失敗（回 503），既不延長無限重試，也不因重發
+        而放寬校驗。challenge 非憑證，暴力請求由冷卻期與 5 次鎖定雙重攔截。
+        """
+        account_id = challenge_store.account_of(data.challenge_token)
+        try:
+            otp, expires_at = challenge_store.resend(data.challenge_token)
+        except ChallengeError as exc:
+            reason = str(exc)
+            status = 429 if reason == "cooldown" else 401
+            _audit_auth_event(request, "login_challenge_resend_denied",
+                              actor_id=account_id, detail=f"reason={reason}")
+            raise HTTPException(status, "暫時無法重發，請稍後再試。" if status == 429
+                                else "挑戰已失效，請重新登入。") from exc
+        email = auth_store.account_email(account_id)
+        failure = _send_otp_mail(
+            api.state.notice_transport, email, otp, "",
+            notice_id=f"otp-{secrets.token_hex(8)}",
+            from_address=os.environ.get("GRANTFLOW_NOTICE_FROM", ""))
+        if failure is not None:
+            challenge_store.void(data.challenge_token)
+            _audit_auth_event(request, "login_challenge_mail_failed",
+                              actor_id=account_id, detail=f"reason={failure} via=resend")
+            raise HTTPException(503, "驗證碼郵件寄送失敗，請稍後再試。")
+        _audit_auth_event(request, "login_challenge_resent", actor_id=account_id,
+                          detail="via=resend")
+        return {"expires_in": max(0, int(expires_at - time.time()))}
 
     @api.post("/api/auth/logout")
     def logout(request: Request, identity: Identity = Depends(_require_identity)):

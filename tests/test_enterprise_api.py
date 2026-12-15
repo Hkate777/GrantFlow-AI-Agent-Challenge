@@ -30,6 +30,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
 
 import app
+from kkg.notice import FakeTransport
 from kkg.oidc import OIDCClient, OIDCConfig
 from kkg.serve import RuntimeConfig
 
@@ -137,16 +138,25 @@ def oidc(idp):
 # ---------------------------------------------------------------------------
 
 def _make_app(tmp_path, *, oidc_client=None, runtime=None, database=None,
-              configs=None):
+              configs=None, notice_transport=None):
     return app.create_app(database or (tmp_path / "cases.sqlite3"),
                           runtime=runtime, oidc_client=oidc_client,
-                          configs=configs,
-                          session_secret=SESSION_SECRET, start_worker=False)
+                          configs=configs, session_secret=SESSION_SECRET,
+                          notice_transport=notice_transport, start_worker=False)
 
 
 def _client(tmp_path, *, peer=LOOPBACK, base_url="http://testserver",
             **kwargs) -> TestClient:
     return TestClient(_make_app(tmp_path, **kwargs), client=peer, base_url=base_url)
+
+
+def _provision_oidc_with_email(client: TestClient, username: str = "alice",
+                               email: str = "alice@example.org") -> None:
+    """建立可供 OIDC 挑戰寄送 OTP 的賬號（有電郵、綁定 OIDC）。"""
+    store = client.app.state.auth
+    if not any(a["id"] == username for a in store.list_accounts()):
+        store.create_account(username, "愛麗絲", "pw-1234", role="operator")
+    store.set_oidc_binding(username, email=email)
 
 
 def _basic(user: str, password: str) -> dict:
@@ -662,7 +672,9 @@ def test_local_login_is_audited(tmp_path):
     denied = [event for event in events if event["action"] == "login_denied"]
     assert len(succeeded) == 1 and succeeded[0]["actor_id"] == "demo"
     assert len(denied) == 1
-    assert denied[0]["detail"] == "reason=invalid_credentials via=local"
+    # P0 登入 IP 留痕：detail 在原有摘要後追加 ip=<hash> region=<tag>（無明文 IP）。
+    assert denied[0]["detail"].startswith("reason=invalid_credentials via=local")
+    assert " ip=" in denied[0]["detail"] and "127.0.0.1" not in denied[0]["detail"]
 
 
 def test_bearer_logout_does_not_claim_revocation(tmp_path):
@@ -1281,3 +1293,56 @@ def test_retired_plan_notification_reads_for_admin_and_members(tmp_path):
                         headers=demo).status_code == 200
     assert reopened.get(f"/api/cases/{case_id}/notifications",
                         headers=_as("op-b")).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# P1：OIDC 異地登入挑戰（email_verified 不替代地點挑戰）
+# ---------------------------------------------------------------------------
+
+def test_oidc_new_location_triggers_challenge(tmp_path, oidc, idp):
+    """OIDC 回調同樣過 decide()：已知公網地點切換時，先發 OTP、不建 Cookie 會話。"""
+    import re
+    transport = FakeTransport()
+    runtime = RuntimeConfig(trust_proxy=True, login_verify="new_location")
+    client = _client(tmp_path, oidc_client=oidc, runtime=runtime,
+                     notice_transport=transport)
+
+    def oidc_callback(forwarded: str):
+        start = _start_login(client)
+        _location, query = _auth_query(start)
+        _set_token(idp, query["nonce"], subject="user-1",
+                   email="alice@example.org", email_verified=True)
+        # 首次註冊 Binding。
+        _provision_oidc_with_email(client)
+        return client.get(
+            "/auth/oidc/callback",
+            params={"code": "auth-code", "state": query["state"]},
+            headers={"X-Forwarded-For": forwarded},
+            follow_redirects=False)
+
+    # 第一次（8.8.8.8）建立異地判定基線 → 正常 302 到首頁、設 Cookie。
+    first = oidc_callback("8.8.8.8")
+    assert first.status_code == 302, first.text
+    assert first.headers["location"] == "/"
+
+    # 第二次換地點（1.1.1.1）→ 302 到 /login?challenge=...，不建新會話。
+    second = oidc_callback("1.1.1.1")
+    assert second.status_code == 302, second.text
+    location = second.headers["location"]
+    assert location.startswith("/login?challenge="), location
+    challenge_token = location.split("challenge=", 1)[1]
+    assert challenge_token and "token" not in location.split("challenge=")[0]
+
+    # 已寄 OTP 郵件、已寫挑戰審計、未建立 Cookie 會話。
+    assert len(transport.messages) == 1
+    actions = _actions(tmp_path / "cases.sqlite3")
+    assert "login_challenge_issued" in actions
+    assert "login_succeeded" in actions  # 只有第一次基線登入
+
+    # 正確 OTP 後拿到 Bearer token（ verify 端點簽 create_session）。
+    body = transport.messages[-1]["body"]
+    match = re.search(r"(\d{6})", body)
+    assert match, body
+    verify = client.post("/api/auth/login/verify", json={
+        "challenge_token": challenge_token, "otp": match.group(1)})
+    assert verify.status_code == 200 and "token" in verify.json(), verify.text

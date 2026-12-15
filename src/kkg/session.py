@@ -48,7 +48,9 @@ _SCHEMA = (
         last_seen TEXT NOT NULL,
         revoked INTEGER NOT NULL DEFAULT 0,
         csrf_secret TEXT NOT NULL,
-        idle_expires_at TEXT
+        idle_expires_at TEXT,
+        created_ip_hash TEXT NOT NULL DEFAULT '',
+        created_region TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS web_sessions_account ON web_sessions(account_id)",
     "CREATE INDEX IF NOT EXISTS web_sessions_expires ON web_sessions(expires_at)",
@@ -59,6 +61,9 @@ _UPGRADE_COLUMNS = {
     "last_seen": "TEXT NOT NULL DEFAULT ''",
     "csrf_secret": "TEXT NOT NULL DEFAULT ''",
     "idle_expires_at": "TEXT",
+    # P0 登入 IP 留痕：只存哈希與地點標籤，明文 IP 永不入庫。
+    "created_ip_hash": "TEXT NOT NULL DEFAULT ''",
+    "created_region": "TEXT NOT NULL DEFAULT ''",
 }
 
 
@@ -177,15 +182,20 @@ class WebSessionStore:
 
     def create(self, account_id: str, *, ttl_hours: float = DEFAULT_TTL_HOURS,
                idle_hours: float = DEFAULT_IDLE_HOURS, csrf_secret: str | None = None,
-               now: datetime | str | None = None) -> dict:
+               now: datetime | str | None = None, ip_hash: str = "",
+               region: str = "") -> dict:
         """建立會話；回傳 ``{token, csrf, expires_at}``，原始 token 僅此一次。
 
         庫中只寫入 token 的 SHA-256。``csrf_secret`` 省略時隨機產生；呼叫方若
-        自行持有（例如由登入流程生成）可傳入，但不得為空字串。
+        自行持有（例如由登入流程生成）可傳入，但不得為空字串。``ip_hash``／
+        ``region`` 為 P0 登入留痕：只接受已脫敏的摘要與地點標籤，明文 IP 由
+        上層在呼叫前丟棄，本層不碰原始地址。
         """
         account = _account_id(account_id)
         if account is None:
             raise ValueError("會話必須綁定非空賬號。")
+        if not isinstance(ip_hash, str) or not isinstance(region, str):
+            raise ValueError("ip_hash／region 必須是文字。")
         ttl = _hours(ttl_hours, "ttl_hours")
         idle = _hours(idle_hours, "idle_hours")
         if csrf_secret is not None and (not isinstance(csrf_secret, str)
@@ -200,10 +210,10 @@ class WebSessionStore:
             connection.execute(
                 "INSERT INTO web_sessions"
                 " (token_hash, account_id, created_at, expires_at, last_seen,"
-                "  revoked, csrf_secret, idle_expires_at)"
-                " VALUES (?,?,?,?,?,0,?,?)",
+                "  revoked, csrf_secret, idle_expires_at, created_ip_hash, created_region)"
+                " VALUES (?,?,?,?,?,0,?,?,?,?)",
                 (_token_hash(token), account, _stamp(moment), _stamp(expires_at),
-                 _stamp(moment), csrf, _stamp(idle_expires_at)))
+                 _stamp(moment), csrf, _stamp(idle_expires_at), ip_hash, region))
         return {"token": token, "csrf": csrf, "expires_at": _stamp(expires_at)}
 
     def resolve(self, token: object, *, now: datetime | str | None = None,

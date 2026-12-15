@@ -31,16 +31,32 @@ HEADER_FILL = PatternFill("solid", fgColor="1F4E79")
 HEADER_FONT = Font(bold=True, color="FFFFFF")
 
 
+# Excel 公式注入防護：這些前綴會令 openpyxl 把字串當公式（data_type='f'），
+# Excel 開啟即執行。申請標題／評語等欄位由申請人可控，必須先中和。
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_text(value: str) -> str:
+    """在危險前綴前加單引號，令 openpyxl 寫成文字（data_type='s'）。"""
+    text = str(value)
+    return "'" + text if text[:1] in _FORMULA_PREFIXES else text
+
+
 def export_workbook(prog: Program, apps: list, findings: dict[str, list[Finding]],
                     scores: dict[str, list[ReviewScore]], out: Path,
                     redactor=None) -> Path:
-    """匯出評審總表；所有文字欄位通過輸出閘門後才寫入試算表。"""
+    """匯出評審總表；所有文字欄位通過輸出閘門與公式中和後才寫入試算表。"""
     active = redactor or Redactor()
 
     def _mask(v: str) -> str:
-        return gate_text(str(v), active)[0]
+        # 先做 PII 脫敏，再防公式注入：單引號前綴令危險值成為純文字，
+        # 不影響問題數／加權總分等數值欄位（它們不經此函式）。
+        return _safe_text(gate_text(str(v), active)[0])
 
     wb = openpyxl.Workbook()
+    # 不要求 Excel 開啟時重算：阻止任何殘留公式被自動執行，也避免外部連結觸發。
+    if wb.calculation is not None:
+        wb.calculation.fullCalcOnLoad = False
 
     # Sheet 1：申請總覽
     ws = wb.active
@@ -100,6 +116,15 @@ def export_workbook(prog: Program, apps: list, findings: dict[str, list[Finding]
     for col in "ABCDEFGH":
         ws3.column_dimensions[col].width = 18
     ws3.column_dimensions["H"].width = 60
+
+    # 統一兜底：即使日後新增欄位漏經 _mask，也不讓任何儲存格以公式寫入。
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+                    if not str(cell.value or "").startswith("'"):
+                        cell.value = "'" + str(cell.value or "")
 
     out.parent.mkdir(parents=True, exist_ok=True)
     wb.save(out)

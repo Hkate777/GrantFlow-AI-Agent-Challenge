@@ -1,0 +1,376 @@
+"""登入地理位置與異地挑戰的共用基礎（P0 IP 留痕 / P1 郵件 OTP）。
+
+隱私契約（與 ``privacy`` 模組一致）：
+- 明文 IP / OTP / challenge token 只存在於記憶體、只參與本次判定，絕不落盤；
+- 入庫一律是 ``hash_ip`` 的摘要前 16 位或 ``mask_ip`` 的網段前綴；
+- 所有人類可讀的判斷（「同城／异地」）都按地點標籤，不按精確 IP——
+  動態 IP 與行動網路切換會令精確比對大量誤報。
+
+本模組只提供純函式與獨立的挑戰 stores，不碰 HTTP：端點組合由 ``app`` 負責。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+
+HASH_PREFIX = 16
+IPV4_PREFIX = 24
+IPV6_PREFIX = 48
+UNKNOWN_REGION = "unknown"
+LOCAL_REGION = "local"
+PRIVATE_REGION = "private"
+
+
+def hash_ip(ip: str, salt: str) -> str:
+    """sha256(salt + ip) 前 16 位；相同 salt 穩定、不同 salt 不可交叉比對。"""
+    return hashlib.sha256((salt + (ip or "")).encode("utf-8")).hexdigest()[:HASH_PREFIX]
+
+
+def mask_ip(ip: str) -> str:
+    """只保留網段前綴：IPv4 /24、IPv6 /48；非法值回 ``unknown``。"""
+    try:
+        address = ipaddress.ip_address(ip)
+    except (ValueError, TypeError):
+        return UNKNOWN_REGION
+    prefix = IPV4_PREFIX if address.version == 4 else IPV6_PREFIX
+    return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
+
+
+def _geoip_region(ip: str) -> str | None:
+    """可選 GeoIP：環境有 ``GRANTFLOW_GEOIP_DB``（mmdb）時才嘗試，缺失即降級。
+
+    刻意不把 geoip 套件寫進 ``requirements.txt``：比賽作品須能離線、零額外
+    依賴啟動。若能導入 ``geoip2`` 且環境指定了 DB 檔，才查城市/國家；查不到
+    回 ``None`` 讓 ``region_of`` 用粗判，絕不因可選依賴缺失令登入失敗。
+    """
+    import os
+    db = (os.environ.get("GRANTFLOW_GEOIP_DB") or "").strip()
+    if not db or not Path(db).exists():
+        return None
+    try:
+        import geoip2.database  # type: ignore
+    except ImportError:
+        return None
+    try:
+        with geoip2.database.Reader(db) as reader:
+            record = reader.city(ip)
+            country = (record.country.iso_code or "").strip()
+            city = (record.city.names or {}).get("en", "").strip()
+            if country and city:
+                return f"{country}/{city}"
+            return country or None
+    except Exception:
+        return None
+
+
+def region_of(ip: str) -> dict:
+    """回傳 ``{region, source}``。
+
+    - 有 GeoIP DB 時 source="geoip"，region 為 ``國家/城市``；
+    - 否則 source="coarse"，loopback=local、私網=private、公網=網段前綴；
+    - 非法 IP 一律 ``unknown``（ ``is_remote`` 對 unknown 回 False，避免誤報）。
+    """
+    try:
+        address = ipaddress.ip_address(ip)
+    except (ValueError, TypeError):
+        return {"region": UNKNOWN_REGION, "source": "coarse"}
+
+    geo = _geoip_region(ip)
+    if geo:
+        return {"region": geo, "source": "geoip"}
+
+    if address.is_loopback:
+        region = LOCAL_REGION
+    elif address.is_private or address.is_link_local:
+        region = PRIVATE_REGION
+    else:
+        region = mask_ip(ip)
+    return {"region": region, "source": "coarse"}
+
+
+_KNOWN_SAFE = frozenset({UNKNOWN_REGION, LOCAL_REGION, PRIVATE_REGION, ""})
+
+# 風險評分權重（P2）：分數只寫審計供評審展示，是否挑戰由 mode 決定（off 永不挑戰）。
+RISK_REMOTE = 40
+RISK_OFFHOURS = 10
+RISK_BLACKLIST = 50
+DEFAULT_RISK_THRESHOLD = 40
+_VALID_MODES = frozenset({"off", "new_location", "always"})
+
+
+def normalize_mode(value: str | None) -> str:
+    """把 ``GRANTFLOW_LOGIN_VERIFY`` 正規化；非法值一律降級 ``off``（安全預設）。"""
+    mode = (value or "").strip().casefold()
+    return mode if mode in _VALID_MODES else "off"
+
+
+def _blacklisted(ip: str) -> bool:
+    """可選黑名單：``GRANTFLOW_IP_BLACKLIST`` 逗號分隔 IP/CIDR，命中 +50。"""
+    import os
+    raw = (os.environ.get("GRANTFLOW_IP_BLACKLIST") or "").strip()
+    if not raw:
+        return False
+    try:
+        address = ipaddress.ip_address(ip)
+    except (ValueError, TypeError):
+        return False
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            if address in ipaddress.ip_network(item, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def decide(previous_region: str, current_region: str, mode: str, *, ip: str = "",
+           hour: int | None = None, threshold: int = DEFAULT_RISK_THRESHOLD) -> dict:
+    """決定是否挑戰並計算風險分（P1 挑戰 + P2 評分合一）。
+
+    - ``off``：永不挑戰（預設，保證演示流程不被驗證碼打斷）；
+    - ``always``：每次都挑戰；
+    - ``new_location``：僅在由已知公網標籤變成另一已知標籤時挑戰。
+
+    風險分：異地 +40、非工作時段（22:00–06:00）+10、黑名單 +50；分數與原因
+    回供上層寫入審計 detail。``hour`` 可注入以便測試；``None`` 取本地小時。
+    """
+    mode = normalize_mode(mode)
+    remote = is_remote(previous_region, current_region)
+    if hour is None:
+        from datetime import datetime
+        hour = datetime.now().hour
+    offhours = 22 <= hour or hour < 6
+    blacklist = _blacklisted(ip)
+    score = (RISK_REMOTE if remote else 0) + (RISK_OFFHOURS if offhours else 0) \
+        + (RISK_BLACKLIST if blacklist else 0)
+    reasons = []
+    if remote:
+        reasons.append("remote")
+    if offhours:
+        reasons.append("offhours")
+    if blacklist:
+        reasons.append("blacklist")
+    if mode == "always":
+        need = True
+    elif mode == "new_location":
+        need = remote
+    else:
+        need = False
+    return {"need_challenge": need, "risk_score": score,
+            "threshold": int(threshold), "reasons": reasons,
+            "mode": mode, "remote": remote}
+
+
+def is_remote(previous_region: str, current_region: str) -> bool:
+    """兩者均為「已知公網地點標籤」且不同才算异地。
+
+    含 unknown/local/private/空值一律回 False：本地開發、內網與無法判定時
+    不應干擾登入，也不應因粗判前綴剛好不同而製造大量誤報。
+    """
+    prev = (previous_region or "").strip()
+    cur = (current_region or "").strip()
+    if prev in _KNOWN_SAFE or cur in _KNOWN_SAFE:
+        return False
+    return prev != cur
+
+
+# ---------------------------------------------------------------------------
+# P1：郵件 OTP 挑戰 stores（獨立表，建在同一 auth.sqlite3）
+# ---------------------------------------------------------------------------
+
+_CHALLENGES_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS login_challenges (
+        token_hash TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        ip_hash TEXT NOT NULL,
+        region TEXT NOT NULL,
+        otp_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        consumed INTEGER NOT NULL DEFAULT 0,
+        last_sent_at REAL NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS login_challenges_account ON login_challenges(account_id)",
+)
+
+OTP_DIGITS = 6
+MAX_ATTEMPTS = 5
+DEFAULT_TTL_SECONDS = 600
+RESEND_COOLDOWN = 30  # 重發間隔（秒），避免轟炸收件匣。
+
+
+def _otp_hash(challenge_token: str, otp: str) -> str:
+    """OTP 摘要與 challenge token 綁定：不同 challenge 相同 OTP 也得不同哈希。"""
+    return hashlib.sha256(f"{challenge_token}:{otp}".encode("utf-8")).hexdigest()
+
+
+class ChallengeError(Exception):
+    """挑戰無效或已消耗／過期／鎖定。"""
+
+
+class LoginChallengeStore:
+    """一次性登入挑戰：token 與 OTP 都只存哈希，明文只回傳一次。
+
+    ``verify`` 的單次消費靠 ``UPDATE ... WHERE consumed=0`` 的 ``rowcount``
+    判斷，併發重放只會有一個請求拿到 ``rowcount==1``。
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        with self._connect() as connection:
+            for statement in _CHALLENGES_SCHEMA:
+                connection.execute(statement)
+            # 舊庫冪等補列：不重建表、不遺失既有挑戰。
+            columns = {row["name"] for row in connection.execute(
+                "PRAGMA table_info(login_challenges)")}
+            if "last_sent_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE login_challenges"
+                    " ADD COLUMN last_sent_at REAL NOT NULL DEFAULT 0")
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _now() -> float:
+        return time.time()
+
+    def create(self, account_id: str, *, ip_hash: str = "", region: str = "",
+               ttl: int = DEFAULT_TTL_SECONDS, now: float | None = None) -> tuple[str, str]:
+        """建立挑戰，回傳 ``(challenge_token, otp)`` 各一次明文。"""
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ValueError("challenge 必須綁定非空賬號。")
+        ttl = int(ttl)
+        if ttl <= 0:
+            raise ValueError("ttl 必須是正整數。")
+        moment = self._now() if now is None else float(now)
+        token = secrets.token_urlsafe(32)
+        otp = f"{secrets.randbelow(10 ** OTP_DIGITS):0{OTP_DIGITS}d}"
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO login_challenges"
+                " (token_hash, account_id, ip_hash, region, otp_hash, created_at,"
+                "  expires_at, attempts, consumed, last_sent_at)"
+                " VALUES (?,?,?,?,?,?,?,0,0,?)",
+                (self._hash_token(token), account_id.strip().casefold(), ip_hash, region,
+                 _otp_hash(token, otp), moment, moment + ttl, moment))
+        return token, otp
+
+    def resend(self, token: str, *, now: float | None = None) -> tuple[str, float]:
+        """重發驗證碼：產生新 OTP 並重置重試次數，回 ``(新 otp, 新過期時刻)``。
+
+        僅在挑戰未消費、未過期且通過冷卻期時允許；失敗拋 ``ChallengeError``。
+        新 OTP 覆寫同一哈希（challenge token 不變），明文只回傳這一次。
+        """
+        if not isinstance(token, str) or not token:
+            raise ChallengeError("invalid")
+        moment = self._now() if now is None else float(now)
+        token_hash = self._hash_token(token)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM login_challenges WHERE token_hash=?", (token_hash,)).fetchone()
+            if row is None:
+                raise ChallengeError("invalid")
+            if row["consumed"]:
+                raise ChallengeError("consumed")
+            if moment >= float(row["expires_at"]):
+                raise ChallengeError("expired")
+            if moment - float(row["last_sent_at"] or 0) < RESEND_COOLDOWN:
+                raise ChallengeError("cooldown")
+            otp = f"{secrets.randbelow(10 ** OTP_DIGITS):0{OTP_DIGITS}d}"
+            connection.execute(
+                "UPDATE login_challenges SET otp_hash=?, attempts=0, last_sent_at=?"
+                " WHERE token_hash=?",
+                (_otp_hash(token, otp), moment, token_hash))
+        return otp, float(row["expires_at"])
+
+    def verify(self, token: str, otp: str, *, now: float | None = None) -> dict:
+        """核驗 OTP；成功回挑戰摘要（含 ip_hash/region/account_id），失敗拋 ``ChallengeError``。
+
+        恆定時間比較、過期／鎖定／重放檢查；成功必須以 ``consumed=0`` 的原子
+        更新取唯一消費權，失敗才累計 attempts（避免成功重入時把 attempts 錯加）。
+        """
+        if not isinstance(token, str) or not token or not isinstance(otp, str) or not otp:
+            raise ChallengeError("invalid")
+        moment = self._now() if now is None else float(now)
+        token_hash = self._hash_token(token)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM login_challenges WHERE token_hash=?", (token_hash,)).fetchone()
+            if row is None:
+                raise ChallengeError("invalid")
+            if row["consumed"]:
+                raise ChallengeError("consumed")
+            if moment >= float(row["expires_at"]):
+                raise ChallengeError("expired")
+            if row["attempts"] >= MAX_ATTEMPTS:
+                connection.execute(
+                    "UPDATE login_challenges SET consumed=1 WHERE token_hash=?", (token_hash,))
+                raise ChallengeError("locked")
+
+            correct = hmac.compare_digest(str(row["otp_hash"]), _otp_hash(token, otp))
+            if not correct:
+                connection.execute(
+                    "UPDATE login_challenges SET attempts=attempts+1 WHERE token_hash=?",
+                    (token_hash,))
+                raise ChallengeError("bad_otp")
+
+            # 原子單次消費：併發重放只有一個請求能拿到 rowcount==1。
+            cursor = connection.execute(
+                "UPDATE login_challenges SET consumed=1 WHERE token_hash=? AND consumed=0",
+                (token_hash,))
+            if cursor.rowcount != 1:
+                raise ChallengeError("consumed")
+            return {"account_id": row["account_id"], "ip_hash": row["ip_hash"],
+                    "region": row["region"], "expires_at": row["expires_at"]}
+
+    def void(self, token: str) -> None:
+        """作廢未寄出成功的挑戰（發信失敗時呼叫），避免殘留可兌換記錄。"""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE login_challenges SET consumed=1 WHERE token_hash=?",
+                (self._hash_token(token),))
+
+    def fail_count(self, token: str) -> int:
+        """只讀取失敗次數（供審計 detail 使用；不記 OTP）。"""
+        if not isinstance(token, str) or not token:
+            return 0
+        row = self._connect().execute(
+            "SELECT attempts FROM login_challenges WHERE token_hash=?",
+            (self._hash_token(token),)).fetchone()
+        return int(row["attempts"]) if row else 0
+
+    def account_of(self, token: str) -> str:
+        """只讀取挑戰綁定的賬號（供失敗審計 subject；不記 OTP／明文 IP）。"""
+        if not isinstance(token, str) or not token:
+            return ""
+        row = self._connect().execute(
+            "SELECT account_id FROM login_challenges WHERE token_hash=?",
+            (self._hash_token(token),)).fetchone()
+        return str(row["account_id"]) if row else ""
+
+    def prune(self, *, now: float | None = None) -> int:
+        """清理已過期挑戰；回傳刪除筆數（可掛到既有會話清理週期）。"""
+        moment = self._now() if now is None else float(now)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM login_challenges WHERE expires_at<=?", (moment,))
+        return cursor.rowcount

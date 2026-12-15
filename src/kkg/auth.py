@@ -61,7 +61,9 @@ _SCHEMA_STATEMENTS = (
         account_id TEXT NOT NULL,
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
-        revoked INTEGER NOT NULL DEFAULT 0
+        revoked INTEGER NOT NULL DEFAULT 0,
+        created_ip_hash TEXT NOT NULL DEFAULT '',
+        created_region TEXT NOT NULL DEFAULT ''
     )""",
     """CREATE TABLE IF NOT EXISTS plan_members (
         plan_id TEXT NOT NULL,
@@ -199,6 +201,17 @@ class AuthStore:
                     if "duplicate column name" not in str(exc).lower():
                         raise
                     existing.add(column)
+            # P0 登入 IP 留痕：Bearer 會話表只補哈希與地點標籤，明文永不入庫。
+            session_columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
+            for column in ("created_ip_hash", "created_region"):
+                if column in session_columns:
+                    continue
+                try:
+                    connection.execute(
+                        f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
             for statement in _INDEX_STATEMENTS:
                 connection.execute(statement)
             if owner:
@@ -245,6 +258,21 @@ class AuthStore:
             self.ensure_schema(connection)
             return [dict(row) for row in connection.execute(
                 "SELECT id, display_name, role, disabled, created_at FROM accounts ORDER BY id")]
+
+    def account_email(self, account_id: str) -> str:
+        """回傳賬號已登記的電郵（僅供 OTP 收件），無／空回空字串。
+
+        只讀 accounts.email，不回口令材料與其他個資；OTP 寄送端據此 fail-closed。
+        """
+        account_id = account_id.strip().casefold() if isinstance(account_id, str) else ""
+        if not account_id:
+            return ""
+        with self._connect() as connection:
+            self.ensure_schema(connection)
+            row = connection.execute(
+                "SELECT email FROM accounts WHERE id=?", (account_id,)).fetchone()
+        email = row["email"] if row else None
+        return email.strip() if isinstance(email, str) else ""
 
     def ensure_defaults(self, bootstrap_password: str | None = None, *, demo: bool = True) -> dict:
         """首次啟動建立賬戶。admin 口令來自環境或隨機；遠端部署（demo=False）
@@ -574,15 +602,20 @@ class AuthStore:
             raise AccountDisabled("賬號已停用，請聯絡管理員。")
         return self._identity(row)
 
-    def create_session(self, identity: Identity) -> str:
+    def create_session(self, identity: Identity, *, ip_hash: str = "",
+                       region: str = "") -> str:
+        """建立 Bearer 會話。``ip_hash``／``region`` 只接受已脫敏值，不明文存 IP。"""
+        if not isinstance(ip_hash, str) or not isinstance(region, str):
+            raise ValueError("ip_hash／region 必須是文字。")
         token = secrets.token_urlsafe(32)
         expires = (_now() + timedelta(hours=SESSION_TTL_HOURS)).isoformat(timespec="seconds")
         with self._connect() as connection:
             self.ensure_schema(connection)
             connection.execute(
-                "INSERT INTO sessions (token, account_id, created_at, expires_at, revoked)"
-                " VALUES (?,?,?,?,0)",
-                (token, identity.account_id, _now().isoformat(timespec="seconds"), expires))
+                "INSERT INTO sessions (token, account_id, created_at, expires_at, revoked,"
+                " created_ip_hash, created_region) VALUES (?,?,?,?,0,?,?)",
+                (token, identity.account_id, _now().isoformat(timespec="seconds"), expires,
+                 ip_hash, region))
         return token
 
     def revoke_session(self, token: str) -> bool:

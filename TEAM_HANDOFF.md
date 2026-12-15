@@ -3,6 +3,8 @@
 > 企業信任交接文件：[docs/enterprise-trust-handoff.md](docs/enterprise-trust-handoff.md)
 >
 > 更新日期：2026-12-04 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執、通知派發、真盲評強化（`blind.py`）、個案級授權，以及**企業級信任（OIDC／會話／計劃授權／審計鏈／遷移 CLI）**都已併入 `main`）
+>
+> **最新進度（2026-12-17，異地登入 OTP ＋ Excel 公式注入）**：新增 `src/kkg/login_guard.py`（IP 哈希／網段脫敏／地點粗判／異地判定／風險評分／郵件 OTP 挑戰 store）。P0 登入 IP 留痕：兩套會話表（`sessions`、`web_sessions`）冪等補 `created_ip_hash`／`created_region`，本地口令與 OIDC 成功、拒絕事件皆記 ip_hash＋region，異地寫 `login_new_location` 審計，明文 IP 不落庫、回環豁免。P1 二次驗證：`GRANTFLOW_LOGIN_VERIFY`（`off`／`new_location`／`always`，預設 off）控制；`/api/auth/login` 經 `decide()` 判定後回 `202`＋challenge token 並寄 OTP，新增 `/api/auth/login/verify` 與 `/api/auth/login/resend`（30 秒冷卻、5 次鎖定），OIDC 回調同樣過閘門（`email_verified` 不替代地點挑戰）；前端 `web/app.js` 新增 OTP 對話框（本地 202 與 OIDC `?challenge=` 參數共用），challenge token 只存內存。寄信失敗／無電郵 fail-closed 回 503，絕不降級放行。P2 風險分（異地 +40／非辦公 +10／黑名單 +50）寫審計詳情；GeoIP 為可選依賴、缺庫粗判。獨立修復：`src/kkg/export.py` 阻擋 Excel 公式注入（危險前綴加單引號＋`fullCalcOnLoad=False`＋保存前兜底掃描）。新增測試 `test_login_guard.py`、`test_login_location.py`、`test_login_challenge.py`、`test_export_formula_injection.py` 與 OIDC 挑戰整合測試；全量 **710 passed + 2 skipped**（原基線 670＋本輪 40），零失敗。待推送（本地 `main`，遠端尚未同步）；推送前請先 `git fetch origin` 確認隊友是否已再推新提交。
 > **現況如實（推送與 CI）**：2026-12-04 兩線合併（隊友線 8 個提交＋企業信任線 56 個提交）後已推送；2026-12-05 起 `main` 為 `a32d6d1`（前端質感精修與系統管理頁）。2026-12-08 核對：本地與 `origin/main` 一致、工作樹乾淨。推送前請先 `git fetch origin` 確認遠端；確切 HEAD 以 `git rev-parse HEAD` 為準，不在本文件寫死 SHA 以免自我過期；遠端 CI 結果以 GitHub 為準。
 > 倉庫：https://github.com/Hkate777/GrantFlow-AI-Agent-Challenge （舊名 KK_Garden，GitHub 自動重定向）
 > 本地檢出：`C:\Users\25345\Documents\New project\KK_Garden`
