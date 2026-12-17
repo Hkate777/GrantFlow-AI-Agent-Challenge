@@ -305,19 +305,36 @@ class LoginChallengeStore:
         token = secrets.token_urlsafe(32)
         otp = f"{secrets.randbelow(10 ** OTP_DIGITS):0{OTP_DIGITS}d}"
         with contextlib.closing(self._connect()) as connection:
-            active = connection.execute(
-                "SELECT COUNT(*) FROM login_challenges"
-                " WHERE account_id=? AND consumed=0 AND expires_at>?",
-                (account_id.strip().casefold(), moment)).fetchone()[0]
-            if int(active) >= MAX_ACTIVE_PER_ACCOUNT:
-                raise ChallengeError("limit")
-            connection.execute(
-                "INSERT INTO login_challenges"
-                " (token_hash, account_id, ip_hash, region, otp_hash, created_at,"
-                "  expires_at, attempts, consumed, last_sent_at, risk_note)"
-                " VALUES (?,?,?,?,?,?,?,0,0,?,?)",
-                (self._hash_token(token), account_id.strip().casefold(), ip_hash, region,
-                 _otp_hash(token, otp), moment, moment + ttl, moment, risk_note or ""))
+            try:
+                # P3 併發加固：COUNT 與 INSERT 必須在同一**寫**交易內。
+                # 連線是 autocommit（isolation_level=None），若只靠兩條獨立
+                # 語句，多執行緒同時 create 會各自讀到舊計數而一起插入
+                #（實測 6 執行緒全部成功，突破上限）。BEGIN IMMEDIATE 先取
+                # SQLite 寫鎖，將併發串行化，第二個之後的請求才會看到已
+                # 提交的挑戰並正確回 limit。
+                connection.execute("BEGIN IMMEDIATE")
+                active = connection.execute(
+                    "SELECT COUNT(*) FROM login_challenges"
+                    " WHERE account_id=? AND consumed=0 AND expires_at>?",
+                    (account_id.strip().casefold(), moment)).fetchone()[0]
+                if int(active) >= MAX_ACTIVE_PER_ACCOUNT:
+                    connection.rollback()
+                    raise ChallengeError("limit")
+                connection.execute(
+                    "INSERT INTO login_challenges"
+                    " (token_hash, account_id, ip_hash, region, otp_hash, created_at,"
+                    "  expires_at, attempts, consumed, last_sent_at, risk_note)"
+                    " VALUES (?,?,?,?,?,?,?,0,0,?,?)",
+                    (self._hash_token(token), account_id.strip().casefold(), ip_hash, region,
+                     _otp_hash(token, otp), moment, moment + ttl, moment, risk_note or ""))
+                connection.commit()
+            except BaseException:
+                # 任何例外路徑都回滾，不留懸掛寫交易（例如 INTO 違反唯一約束、
+                # 磁碟錯誤、KeyboardInterrupt）； limit 分支已回滾，此處
+                # in_transaction 為 False 時不重複動作。
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
         return token, otp
 
     def resend(self, token: str, *, now: float | None = None) -> tuple[str, float]:

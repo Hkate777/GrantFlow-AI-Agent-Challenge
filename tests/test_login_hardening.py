@@ -134,3 +134,85 @@ def test_decide_invalid_timezone_falls_back_to_server_local():
     assert _local_hour(lambda tzinfo=None: datetime(2026, 1, 1, 3),
                        "Not/A_Zone") == 3
     assert _local_hour(lambda tzinfo=None: datetime(2026, 1, 1, 3), None) == 3
+
+
+# ---------------------------------------------------------------------------
+# P3 併發加固：create() 的 COUNT＋INSERT 必須在同一寫交易內
+# ---------------------------------------------------------------------------
+
+def test_concurrent_create_respects_active_limit(tmp_path):
+    """PoC 回歸：8 執行緒 Barrier 同時 create 同一賬號，成功數恰為上限 3。
+
+    修復前 COUNT 與 INSERT 分屬兩條 autocommit 語句，寫鎖未握住，8 個請求
+    全部成功；修復後 BEGIN IMMEDIATE 串行化，剩餘 5 個統一回 limit。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    store = _store(tmp_path)
+    threads = 8
+    barrier = threading.Barrier(threads)
+
+    def worker(index):
+        barrier.wait(timeout=10)  # 所有執行緒同時衝擊
+        try:
+            store.create("acct-concurrent", ip_hash=f"hash-{index}",
+                         region="8.8.8.0/24", now=1000.0,
+                         risk_note=f"risk=40 n={index}")
+            return "ok"
+        except ChallengeError as exc:
+            assert str(exc) == "limit"
+            return "limit"
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        results = list(pool.map(worker, range(threads)))
+
+    assert results.count("ok") == MAX_ACTIVE_PER_ACCOUNT
+    assert results.count("limit") == threads - MAX_ACTIVE_PER_ACCOUNT
+    connection = store._connect()
+    try:
+        active = connection.execute(
+            "SELECT COUNT(*) FROM login_challenges"
+            " WHERE account_id='acct-concurrent' AND consumed=0 AND expires_at>1000.0"
+        ).fetchone()[0]
+        total = connection.execute("SELECT COUNT(*) FROM login_challenges").fetchone()[0]
+    finally:
+        connection.close()
+    assert active == MAX_ACTIVE_PER_ACCOUNT
+    assert total == MAX_ACTIVE_PER_ACCOUNT  # 沒有多余行被插入
+    # 併發後 store 仍可用，且沒有懸掛交易：過期後可再建立。
+    store.create("acct-concurrent", now=2000.0)  # 舊挑戰已過期，名額釋放
+
+
+def test_create_failure_leaves_no_open_transaction(tmp_path):
+    """例外路徑（含 unique 衝突）回滾後連線可立即重用，不留懸掛交易。"""
+    import hashlib
+    store = _store(tmp_path)
+    token, _ = store.create("acct-1", now=1000.0)
+    connection = store._connect()
+    try:
+        # 手動插入與即將建立挑戰相同的 token_hash，製造 INSERT 衝突。
+        connection.execute(
+            "INSERT INTO login_challenges"
+            " (token_hash, account_id, ip_hash, region, otp_hash, created_at, expires_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (hashlib.sha256(b"collision-token").hexdigest(), "x", "", "", "", 1.0, 2.0))
+        connection.commit()
+    finally:
+        connection.close()
+    # 用 monkeypatch 令 secrets.token_urlsafe 回傳固定值，觸發 UNIQUE 約束。
+    import kkg.login_guard as guard
+    original = guard.secrets.token_urlsafe
+
+    def fake_token(_):
+        return "collision-token"
+
+    guard.secrets.token_urlsafe = fake_token
+    try:
+        with pytest.raises(Exception):
+            store.create("acct-2", now=1000.0)
+    finally:
+        guard.secrets.token_urlsafe = original
+    # 同一 store 後續操作仍正常（無懸掛交易／鎖）。
+    assert store.fail_count(token) == 0
+    store.create("acct-2", now=1000.0)
