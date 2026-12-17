@@ -202,6 +202,8 @@ _CHALLENGES_SCHEMA = (
         last_sent_at REAL NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX IF NOT EXISTS login_challenges_account ON login_challenges(account_id)",
+    # 過期清理查詢（prune 的 DELETE ... WHERE expires_at<=?）走此索引，免全表掃描。
+    "CREATE INDEX IF NOT EXISTS login_challenges_expires ON login_challenges(expires_at)",
 )
 
 OTP_DIGITS = 6

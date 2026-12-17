@@ -53,6 +53,13 @@ _HASH_FIELDS = ("seq", "at", "actor_id", "actor_name", "action", "subject", "det
                 "request_id", "prev_hash")
 _SELECT_EVENTS = "SELECT " + ", ".join(_EVENT_COLUMNS) + " FROM audit_events"
 
+_SCENARIO_INDEXES = (
+    # 登入路徑熱查詢：_last_success_region 按 (action, subject) 取最近一條；
+    # 審計條數上萬後無索引即每次登入全表掃描（P2 性能加固）。
+    "CREATE INDEX IF NOT EXISTS idx_audit_action_subject"
+    " ON audit_events(action, subject)",
+)
+
 # 逐條 execute 建表：executescript 會先提交呼叫方的事務，破壞「審計與業務同一事務」。
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS audit_events (
@@ -110,8 +117,14 @@ def _row(values: tuple) -> dict:
 
 
 def ensure_schema(connection: sqlite3.Connection) -> None:
-    """冪等建立審計表；只 execute，不提交呼叫方的事務。"""
+    """冪等建立審計表與查詢索引；只 execute，不提交呼叫方的事務。
+
+    索引用 ``CREATE INDEX IF NOT EXISTS``：老庫首次升級後即可建成，
+    重複呼叫不重做、不鎖表超過毫秒級。
+    """
     for statement in _SCHEMA:
+        connection.execute(statement)
+    for statement in _SCENARIO_INDEXES:
         connection.execute(statement)
 
 
