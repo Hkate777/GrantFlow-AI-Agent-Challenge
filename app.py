@@ -252,6 +252,9 @@ OIDC_STATE_TTL_SECONDS = 600
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _MIN_SESSION_SECRET = 32
 _WWW_AUTHENTICATE = {"WWW-Authenticate": 'Basic realm="GrantFlow", charset="UTF-8"'}
+# 挑戰相關拒絕的統一文案：verify 失敗與「每賬號活躍挑戰數達上限」共用，
+# 不透露差異原因（P3 防枚舉加固；原因細節只寫審計）。
+_CHALLENGE_DENIED_MESSAGE = "驗證碼錯誤、已過期或已失效。"
 
 
 def _auth_challenge(request: Request) -> dict[str, str]:
@@ -1336,15 +1339,30 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         ip_hash, region = _login_ip_context(request)
         previous = _last_success_region(request, account["id"])
         ip_plain = client_ip(request, trust_proxy=runtime.trust_proxy)
-        decision = _decide(previous, region, runtime.login_verify, ip=ip_plain)
+        decision = _decide(previous, region, runtime.login_verify, ip=ip_plain,
+                    tz=runtime.login_timezone)
         if decision["need_challenge"]:
             # P1：OIDC 的 email_verified 只證明郵件歸屬，不替代地點挑戰。
-            # 挑戰時不建 Cookie 會話，改導向登入頁的 OTP 對話框（前端讀 challenge 參數）。
+            # 挑戰時不建 Cookie 會話，改導向登入頁的 OTP 對話框。
             challenge_email = auth_store.account_email(account["id"]) or (
                 email if isinstance(email, str) else "")
-            token, otp = challenge_store.create(account["id"], ip_hash=ip_hash, region=region)
             note = (f"via=oidc risk={decision['risk_score']}"
                     f" reasons={','.join(decision['reasons']) or 'none'}")
+            try:
+                token, otp = challenge_store.create(account["id"], ip_hash=ip_hash,
+                                                    region=region, risk_note=note)
+            except ChallengeError as exc:
+                if str(exc) != "limit":
+                    raise
+                # P3 加固：每賬號活躍挑戰數達上限時拒絕。回應與既有登入失敗
+                # 同一語義（401＋通用文案），不透露「是上限」還是其他原因。
+                _audit_auth_event(request, "challenge_limit_hit",
+                                  actor_id=account["id"],
+                                  actor_name=account.get("display_name") or account["id"],
+                                  subject=account["id"], detail=f"{note} ip_hash={ip_hash}",
+                                  ip_hash=ip_hash, region=region)
+                return _clear_oidc_state(_callback_error(
+                    request, 401, "登入驗證失敗，請重新登入。", "login_failed"))
             failure = _send_otp_mail(
                 transport, challenge_email, otp, region,
                 notice_id=f"otp-{secrets.token_hex(8)}",
@@ -1361,8 +1379,11 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                                      detail=note, ip_hash=ip_hash, region=region):
                 challenge_store.void(token)
                 return _clear_oidc_state(_json_status(503, "登入記錄失敗，請稍後再試。"))
+            # P3 加固：challenge token 不走 URL query（會進反向代理／伺服器存取
+            # 日誌），改走 URL fragment——fragment 不會被瀏覽器送到伺服器，
+            # 存取日誌與 Referer 都看不到；前端從 location.hash 讀取。
             response = RedirectResponse(
-                f"/login?challenge={token}", status_code=302)
+                f"/login#challenge={token}", status_code=302)
             response.headers["Cache-Control"] = "no-store"
             return _clear_oidc_state(response)
         session = sessions.create(account["id"], ttl_hours=session_ttl,
@@ -2208,7 +2229,8 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
         previous = _last_success_region(request, identity.account_id)
         # P1：明文 IP 只在此即時參與黑名單評分，用完即棄、不入庫、不進回應。
         ip_plain = client_ip(request, trust_proxy=runtime.trust_proxy)
-        decision = _decide(previous, region, runtime.login_verify, ip=ip_plain)
+        decision = _decide(previous, region, runtime.login_verify, ip=ip_plain,
+                    tz=runtime.login_timezone)
         risk_note = (f"risk={decision['risk_score']}"
                      f" reasons={','.join(decision['reasons']) or 'none'}"
                      f" mode={decision['mode']}")
@@ -2245,8 +2267,20 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                               detail=f"reason=missing_email {note}",
                               ip_hash=ip_hash, region=region)
             raise HTTPException(503, "未能寄送登入驗證碼：賬號未登記電郵，請聯絡管理員。")
-        token, otp = challenge_store.create(
-            account_id, ip_hash=ip_hash, region=region)
+        try:
+            token, otp = challenge_store.create(
+                account_id, ip_hash=ip_hash, region=region, risk_note=note)
+        except ChallengeError as exc:
+            if str(exc) != "limit":
+                raise
+            # P3 加固：每賬號活躍挑戰數達上限時拒絕，不寄新郵件（防驗證碼郵件
+            # 轟炸）。回 401 與挑戰失敗共用同一條通用文案，不透露「是上限」
+            # 還是其他原因；審計記 challenge_limit_hit 供追查。
+            _audit_auth_event(request, "challenge_limit_hit", actor_id=account_id,
+                              actor_name=display_name, subject=account_id,
+                              detail=f"{note} ip_hash={ip_hash}",
+                              ip_hash=ip_hash, region=region)
+            raise HTTPException(401, _CHALLENGE_DENIED_MESSAGE) from exc
         notice_id = f"otp-{secrets.token_hex(8)}"
         failure = _send_otp_mail(
             api.state.notice_transport, email, otp, region,
@@ -2282,14 +2316,17 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                 request, "login_challenge_failed",
                 actor_id=challenge_store.account_of(data.challenge_token),
                 detail=f"reason={exc} attempts={challenge_store.fail_count(data.challenge_token)}")
-            raise HTTPException(401, "驗證碼錯誤、已過期或已失效。") from exc
+            raise HTTPException(401, _CHALLENGE_DENIED_MESSAGE) from exc
         identity = auth_store.identity_for_account(result["account_id"])
         if identity is None:
             raise HTTPException(401, "驗證失敗，請重新登入。")
+        # 衛生收尾：via=otp 的 login_succeeded 補上與本地路徑一致的風險分摘要
+        #（挑戰建立時存入 login_challenges.risk_note，這裡原樣帶入）。
+        otp_note = f"via=otp {result['risk_note']}".strip()
         if not _audit_auth_event(
                 request, "login_succeeded", actor_id=identity.account_id,
                 actor_name=identity.display_name, subject=identity.account_id,
-                detail="via=otp", ip_hash=result["ip_hash"], region=result["region"]):
+                detail=otp_note, ip_hash=result["ip_hash"], region=result["region"]):
             raise HTTPException(503, "登入記錄失敗，請稍後再試。")
         token = auth_store.create_session(
             identity, ip_hash=result["ip_hash"], region=result["region"])

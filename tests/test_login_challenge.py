@@ -220,3 +220,62 @@ def test_verified_session_carries_region_and_ip_hash(tmp_path):
         (verified["token"],)).fetchone()
     assert row[0] == "1.1.1.0/24"
     assert len(row[1]) == 16 and "1.1.1.1" not in row[1]
+
+
+# ---------------------------------------------------------------------------
+# P3 加固：每賬號活躍挑戰上限 / 風險摘要入庫 / token 不走 URL query
+# ---------------------------------------------------------------------------
+
+def test_challenge_limit_uniform_401_and_audit(tmp_path):
+    """PoC：連續 6 次異地登入，前 3 次正常 202，其後統一 401、不再寄郵件。"""
+    client, tr = _app(tmp_path, mode="always")
+    statuses = []
+    for _ in range(6):
+        resp = _login(client, "8.8.8.8")
+        statuses.append(resp.status_code)
+    assert statuses[:3] == [202, 202, 202]
+    assert statuses[3:] == [401, 401, 401]
+    # 語義統一：所有 401 回同一條通用文案，不透露「是上限」還是其他原因。
+    denial = client.post("/api/auth/login/verify",
+                         json={"challenge_token": "bogus", "otp": "000000"})
+    for resp in [_login(client, "8.8.8.8"), denial]:
+        assert resp.status_code in (202, 401)
+        if resp.status_code == 401:
+            assert resp.json()["detail"] == "驗證碼錯誤、已過期或已失效。"
+    # 郵件只有前 3 次的；超限後不再寄（防轟炸）。
+    assert len(tr.messages) == 3
+    # 審計記 challenge_limit_hit（6 次登入循環 3 次＋語義檢查再觸發 1 次）。
+    actions = [row[0] for row in sqlite3.connect(tmp_path / "cases.sqlite3").execute(
+        "SELECT action FROM audit_events")]
+    assert actions.count("challenge_limit_hit") == 4
+    # 活躍挑戰數 ≤ 3。
+    connection = sqlite3.connect(tmp_path / "auth.sqlite3")
+    try:
+        active = connection.execute(
+            "SELECT COUNT(*) FROM login_challenges WHERE consumed=0").fetchone()[0]
+    finally:
+        connection.close()
+    assert active <= 3
+
+
+def test_via_otp_login_succeeded_includes_risk_summary(tmp_path):
+    """衛生收尾：via=otp 的 login_succeeded 帶上與本地路徑一致的風險分摘要。"""
+    client, tr = _app(tmp_path, mode="always")
+    resp = _login(client, "1.1.1.1")
+    assert resp.status_code == 202
+    ct = resp.json()["challenge_token"]
+    otp = _otp_from(tr.messages)
+    verify = client.post("/api/auth/login/verify",
+                         json={"challenge_token": ct, "otp": otp})
+    assert verify.status_code == 200
+    connection = sqlite3.connect(tmp_path / "cases.sqlite3")
+    try:
+        rows = connection.execute(
+            "SELECT detail FROM audit_events WHERE action='login_succeeded'"
+            " AND detail LIKE 'via=otp%' ORDER BY seq DESC LIMIT 1").fetchall()
+    finally:
+        connection.close()
+    assert rows, "缺少 via=otp 的 login_succeeded 審計"
+    detail = rows[0][0]
+    assert detail.startswith("via=otp risk=") and "reasons=" in detail
+    assert "mode=always" in detail

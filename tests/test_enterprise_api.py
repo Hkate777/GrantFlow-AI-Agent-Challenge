@@ -1325,13 +1325,15 @@ def test_oidc_new_location_triggers_challenge(tmp_path, oidc, idp):
     assert first.status_code == 302, first.text
     assert first.headers["location"] == "/"
 
-    # 第二次換地點（1.1.1.1）→ 302 到 /login?challenge=...，不建新會話。
+    # 第二次換地點（1.1.1.1）→ 302 到 /login#challenge=...，不建新會話。
+    # P3 加固：token 走 URL fragment，絕不出現在 query（避免進伺服器存取日誌）。
     second = oidc_callback("1.1.1.1")
     assert second.status_code == 302, second.text
     location = second.headers["location"]
-    assert location.startswith("/login?challenge="), location
-    challenge_token = location.split("challenge=", 1)[1]
-    assert challenge_token and "token" not in location.split("challenge=")[0]
+    assert location.startswith("/login#challenge="), location
+    assert "challenge=" not in location.split("#", 1)[0]
+    challenge_token = location.split("#challenge=", 1)[1]
+    assert challenge_token and "token" not in location.split("#challenge=")[0]
 
     # 已寄 OTP 郵件、已寫挑戰審計、未建立 Cookie 會話。
     assert len(transport.messages) == 1
@@ -1346,3 +1348,51 @@ def test_oidc_new_location_triggers_challenge(tmp_path, oidc, idp):
     verify = client.post("/api/auth/login/verify", json={
         "challenge_token": challenge_token, "otp": match.group(1)})
     assert verify.status_code == 200 and "token" in verify.json(), verify.text
+
+
+def test_challenge_token_never_in_url_query(tmp_path, oidc, idp):
+    """P3 加固：挑戰 token 只走 URL fragment，任何響應的 query 都不出現 token。
+
+    ``challenge_token`` 不是最終憑證且 OTP 有 5 次嘗試上限，但仍不該進反向代理
+    ／伺服器存取日誌——query 會被記錄，fragment 不會。此測試跑完整 OIDC 異地
+    流程，逐一檢查每個 3xx 響應的 Location。
+    """
+    transport = FakeTransport()
+    runtime = RuntimeConfig(trust_proxy=True, login_verify="new_location")
+    client = _client(tmp_path, oidc_client=oidc, runtime=runtime,
+                     notice_transport=transport)
+
+    # 基線登入（8.8.8.8）：正常 302 到首頁，Location 無任何 token。
+    start = _start_login(client)
+    _location, query = _auth_query(start)
+    _set_token(idp, query["nonce"], subject="user-1",
+               email="alice@example.org", email_verified=True)
+    _provision_oidc_with_email(client)
+    first = client.get("/auth/oidc/callback",
+                       params={"code": "auth-code", "state": query["state"]},
+                       headers={"X-Forwarded-For": "8.8.8.8"},
+                       follow_redirects=False)
+    assert first.status_code == 302
+    assert "challenge=" not in first.headers["location"]
+
+    # 換地點（1.1.1.1）觸發挑戰：Location 只允許 fragment 攜帶 token。
+    start = _start_login(client)
+    _location, query = _auth_query(start)
+    _set_token(idp, query["nonce"], subject="user-1")
+    second = client.get("/auth/oidc/callback",
+                        params={"code": "auth-code", "state": query["state"]},
+                        headers={"X-Forwarded-For": "1.1.1.1"},
+                        follow_redirects=False)
+    assert second.status_code == 302
+    location = second.headers["location"]
+    assert location.startswith("/login#challenge="), location
+    token_in_fragment = location.split("#challenge=", 1)[1]
+    # 核心斷言：query 部分（# 之前）絕不含 challenge token 或 challenge 參數。
+    query_part = location.split("#", 1)[0]
+    assert "challenge" not in query_part and "?" not in query_part
+
+    # 202 JSON 路徑（本地口令）同樣不在 URL 帶 token——token 只在回應正文，
+    # 前端存於記憶體；verify／resend 響應也不含 Location。
+    verify = client.post("/api/auth/login/verify", json={
+        "challenge_token": token_in_fragment, "otp": "000000"})
+    assert verify.status_code == 401 and "location" not in verify.headers

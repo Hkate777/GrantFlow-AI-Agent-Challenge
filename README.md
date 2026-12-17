@@ -230,6 +230,7 @@ python cli.py --region CN    # 中國內地（簡體，個人信息保護法／�
 | `GRANTFLOW_ENFORCE_IDENTITY` | 單機也啟用完整身份綁定（停用弱口令賬號、收窄批量評分通道） | `false` |
 | `GRANTFLOW_CASE_SCOPE` | 啟用個案級可見性骨架（讀寫均過濾；授權表或評委指派限制）；預設關閉，部署時須設為 `1` 才生效 | `false` |
 | `GRANTFLOW_LOGIN_VERIFY` | 異地登入二次驗證：`off`（預設，不中斷演示）／`new_location`（僅已知公網地點切換時發 OTP）／`always`（每次登入皆挑戰） | `off` |
+| `GRANTFLOW_LOGIN_TIMEZONE` | 「非辦公時段」風險加分按哪個 IANA 時區判定（如 `Asia/Hong_Kong`）；預設空值＝伺服器本地時區，伺服器在境外／UTC 時建議覆蓋 | 空 |
 | `GRANTFLOW_GEOIP_DB` | 可選離線 GeoIP 庫路徑；缺失時地點粗判（loopback=local／私網=private／公網前綴），不裝庫也能跑 | 空 |
 | `GRANTFLOW_IP_BLACKLIST` | 可選 IP／CIDR 黑名單（逗號分隔），命中在風險評分加 50 分並寫審計 | 空 |
 

@@ -2424,17 +2424,21 @@ function showChallengeDialog(token, { expiresIn = 600 } = {}) {
 }
 
 function cleanChallengeParam() {
+  // 挑戰 token 現在只出現在 URL fragment（#challenge=...），不會進伺服器存取
+  // 日誌；前端讀取後立刻從地址欄清掉，也不留瀏覽器歷史。
   try {
     const url = new URL(window.location.href);
-    if (!url.searchParams.has("challenge")) return;
-    url.searchParams.delete("challenge");
-    window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+    if (!url.hash || !url.hash.startsWith("#challenge=")) return;
+    window.history.replaceState({}, "", url.pathname + url.search);
   } catch { /* URL API 不可用時保留原狀 */ }
 }
 
 function pendingChallenge() {
+  // 從 URL fragment 讀挑戰 token（OIDC 回調導向 /login#challenge=<token>；
+  // fragment 不會被瀏覽器送到伺服器，不進反向代理／伺服器存取日誌）。
   try {
-    return new URL(window.location.href).searchParams.get("challenge") || "";
+    const match = window.location.hash.match(/^#challenge=([^&]+)/);
+    return match ? decodeURIComponent(match[1]) : "";
   } catch { return ""; }
 }
 
@@ -2464,7 +2468,8 @@ async function loadMe() {
 document.querySelector("#auth-toggle")?.addEventListener("click", toggleAuth);
 
 loadMe().finally(() => {
-  // OIDC 異地挑戰：回調導向 /login?challenge=<token>，前端接手 OTP 對話框。
+  // OIDC 異地挑戰：回調導向 /login#challenge=<token>（fragment 不進伺服器日誌），
+  // 前端接手 OTP 對話框並即時清掉地址欄殘留。
   const challenge = pendingChallenge();
   if (challenge) {
     showChallengeDialog(challenge);

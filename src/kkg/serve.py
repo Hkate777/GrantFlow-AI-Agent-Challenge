@@ -60,6 +60,10 @@ class RuntimeConfig:
     # 異地登入二次驗證：off（預設）/ new_location（僅異地挑戰）/ always（每次挑戰）。
     # 預設 off 是刻意選擇：比賽演示流程不能被驗證碼卡住；見 README 現場開啟方法。
     login_verify: str = "off"
+    # 「非工作時段」風險加分按哪個 IANA 時區判定（P3 加固）：預設空字串＝
+    # 伺服器本地時區（與既有行為一致）；伺服器在境外／UTC 時可用
+    # GRANTFLOW_LOGIN_TIMEZONE=Asia/Hong_Kong 覆蓋，避免深夜誤判。
+    login_timezone: str = ""
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
@@ -81,6 +85,8 @@ class RuntimeConfig:
             case_scope=_env_bool("GRANTFLOW_CASE_SCOPE"),
             login_verify=(os.environ.get("GRANTFLOW_LOGIN_VERIFY", cls.login_verify)
                           .strip().casefold() or cls.login_verify),
+            login_timezone=(os.environ.get("GRANTFLOW_LOGIN_TIMEZONE", "").strip()
+                            or cls.login_timezone),
         )
 
     @property

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -134,7 +135,8 @@ def _blacklisted(ip: str) -> bool:
 
 
 def decide(previous_region: str, current_region: str, mode: str, *, ip: str = "",
-           hour: int | None = None, threshold: int = DEFAULT_RISK_THRESHOLD) -> dict:
+           hour: int | None = None, tz: str | None = None,
+           threshold: int = DEFAULT_RISK_THRESHOLD) -> dict:
     """決定是否挑戰並計算風險分（P1 挑戰 + P2 評分合一）。
 
     - ``off``：永不挑戰（預設，保證演示流程不被驗證碼打斷）；
@@ -143,12 +145,15 @@ def decide(previous_region: str, current_region: str, mode: str, *, ip: str = ""
 
     風險分：異地 +40、非工作時段（22:00–06:00）+10、黑名單 +50；分數與原因
     回供上層寫入審計 detail。``hour`` 可注入以便測試；``None`` 取本地小時。
+    ``tz``（IANA 時區名，如 ``Asia/Hong_Kong``）指定「非工作時段」按哪個時區
+    判定（P3 加固）：伺服器在境外／UTC 時不再誤判；時區無效或系統缺 tzdata
+    時安全降級為伺服器本地時間。
     """
     mode = normalize_mode(mode)
     remote = is_remote(previous_region, current_region)
     if hour is None:
         from datetime import datetime
-        hour = datetime.now().hour
+        hour = _local_hour(datetime.now, tz)
     offhours = 22 <= hour or hour < 6
     blacklist = _blacklisted(ip)
     score = (RISK_REMOTE if remote else 0) + (RISK_OFFHOURS if offhours else 0) \
@@ -169,6 +174,21 @@ def decide(previous_region: str, current_region: str, mode: str, *, ip: str = ""
     return {"need_challenge": need, "risk_score": score,
             "threshold": int(threshold), "reasons": reasons,
             "mode": mode, "remote": remote}
+
+
+def _local_hour(now_callable, tz: str | None) -> int:
+    """按指定 IANA 時區取當前小時；``tz`` 為空或無效時用伺服器本地時間。
+
+    時區解析失敗（拼錯名、系統缺 tzdata）一律降級而不是讓登入失敗——
+    offhours 只影響風險分（+10），不該有權否決登入本身。
+    """
+    if tz:
+        try:
+            from zoneinfo import ZoneInfo
+            return now_callable(ZoneInfo(tz)).hour
+        except Exception:
+            pass
+    return now_callable().hour
 
 
 def is_remote(previous_region: str, current_region: str) -> bool:
@@ -199,7 +219,8 @@ _CHALLENGES_SCHEMA = (
         expires_at TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         consumed INTEGER NOT NULL DEFAULT 0,
-        last_sent_at REAL NOT NULL DEFAULT 0
+        last_sent_at REAL NOT NULL DEFAULT 0,
+        risk_note TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX IF NOT EXISTS login_challenges_account ON login_challenges(account_id)",
     # 過期清理查詢（prune 的 DELETE ... WHERE expires_at<=?）走此索引，免全表掃描。
@@ -208,6 +229,10 @@ _CHALLENGES_SCHEMA = (
 
 OTP_DIGITS = 6
 MAX_ATTEMPTS = 5
+# 每賬號活躍挑戰上限（P3 郵件轟炸加固）：持有效口令的攻擊者換 IP 反覆觸發
+# 異地登入，可無限給目標郵箱刷驗證碼郵件。達上限時 ``create`` 拋
+# ``ChallengeError("limit")``，端點層拒絕並記 challenge_limit_hit 審計。
+MAX_ACTIVE_PER_ACCOUNT = 3
 DEFAULT_TTL_SECONDS = 600
 RESEND_COOLDOWN = 30  # 重發間隔（秒），避免轟炸收件匣。
 
@@ -230,7 +255,7 @@ class LoginChallengeStore:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             for statement in _CHALLENGES_SCHEMA:
                 connection.execute(statement)
             # 舊庫冪等補列：不重建表、不遺失既有挑戰。
@@ -240,6 +265,12 @@ class LoginChallengeStore:
                 connection.execute(
                     "ALTER TABLE login_challenges"
                     " ADD COLUMN last_sent_at REAL NOT NULL DEFAULT 0")
+            if "risk_note" not in columns:
+                # 衛生收尾：挑戰建立時的風險分摘要入庫，verify 成功後原樣帶入
+                # login_succeeded 審計，令 via=otp 與 via=local 摘要欄位一致。
+                connection.execute(
+                    "ALTER TABLE login_challenges"
+                    " ADD COLUMN risk_note TEXT NOT NULL DEFAULT ''")
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -256,8 +287,15 @@ class LoginChallengeStore:
         return time.time()
 
     def create(self, account_id: str, *, ip_hash: str = "", region: str = "",
-               ttl: int = DEFAULT_TTL_SECONDS, now: float | None = None) -> tuple[str, str]:
-        """建立挑戰，回傳 ``(challenge_token, otp)`` 各一次明文。"""
+               ttl: int = DEFAULT_TTL_SECONDS, now: float | None = None,
+               risk_note: str = "") -> tuple[str, str]:
+        """建立挑戰，回傳 ``(challenge_token, otp)`` 各一次明文。
+
+        每賬號活躍（未消費、未過期）挑戰數達 ``MAX_ACTIVE_PER_ACCOUNT`` 時拋
+        ``ChallengeError("limit")``——由端點層統一拒絕，避免給同一收件匣刷郵件。
+        ``risk_note`` 是挑戰建立時的風險分摘要（不含 OTP／明文 IP），verify
+        成功後原樣帶入 login_succeeded 審計。
+        """
         if not isinstance(account_id, str) or not account_id.strip():
             raise ValueError("challenge 必須綁定非空賬號。")
         ttl = int(ttl)
@@ -266,14 +304,20 @@ class LoginChallengeStore:
         moment = self._now() if now is None else float(now)
         token = secrets.token_urlsafe(32)
         otp = f"{secrets.randbelow(10 ** OTP_DIGITS):0{OTP_DIGITS}d}"
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
+            active = connection.execute(
+                "SELECT COUNT(*) FROM login_challenges"
+                " WHERE account_id=? AND consumed=0 AND expires_at>?",
+                (account_id.strip().casefold(), moment)).fetchone()[0]
+            if int(active) >= MAX_ACTIVE_PER_ACCOUNT:
+                raise ChallengeError("limit")
             connection.execute(
                 "INSERT INTO login_challenges"
                 " (token_hash, account_id, ip_hash, region, otp_hash, created_at,"
-                "  expires_at, attempts, consumed, last_sent_at)"
-                " VALUES (?,?,?,?,?,?,?,0,0,?)",
+                "  expires_at, attempts, consumed, last_sent_at, risk_note)"
+                " VALUES (?,?,?,?,?,?,?,0,0,?,?)",
                 (self._hash_token(token), account_id.strip().casefold(), ip_hash, region,
-                 _otp_hash(token, otp), moment, moment + ttl, moment))
+                 _otp_hash(token, otp), moment, moment + ttl, moment, risk_note or ""))
         return token, otp
 
     def resend(self, token: str, *, now: float | None = None) -> tuple[str, float]:
@@ -286,7 +330,7 @@ class LoginChallengeStore:
             raise ChallengeError("invalid")
         moment = self._now() if now is None else float(now)
         token_hash = self._hash_token(token)
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             row = connection.execute(
                 "SELECT * FROM login_challenges WHERE token_hash=?", (token_hash,)).fetchone()
             if row is None:
@@ -314,7 +358,7 @@ class LoginChallengeStore:
             raise ChallengeError("invalid")
         moment = self._now() if now is None else float(now)
         token_hash = self._hash_token(token)
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             row = connection.execute(
                 "SELECT * FROM login_challenges WHERE token_hash=?", (token_hash,)).fetchone()
             if row is None:
@@ -342,37 +386,46 @@ class LoginChallengeStore:
             if cursor.rowcount != 1:
                 raise ChallengeError("consumed")
             return {"account_id": row["account_id"], "ip_hash": row["ip_hash"],
-                    "region": row["region"], "expires_at": row["expires_at"]}
+                    "region": row["region"], "expires_at": row["expires_at"],
+                    "risk_note": row["risk_note"] or ""}
 
     def void(self, token: str) -> None:
         """作廢未寄出成功的挑戰（發信失敗時呼叫），避免殘留可兌換記錄。"""
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             connection.execute(
                 "UPDATE login_challenges SET consumed=1 WHERE token_hash=?",
                 (self._hash_token(token),))
 
     def fail_count(self, token: str) -> int:
-        """只讀取失敗次數（供審計 detail 使用；不記 OTP）。"""
+        """只讀取失敗次數（供審計 detail 使用；不記 OTP）。
+
+        讀取用 ``contextlib.closing`` 顯式關閉連線，不依賴垃圾回收。
+        """
         if not isinstance(token, str) or not token:
             return 0
-        row = self._connect().execute(
-            "SELECT attempts FROM login_challenges WHERE token_hash=?",
-            (self._hash_token(token),)).fetchone()
+        with contextlib.closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT attempts FROM login_challenges WHERE token_hash=?",
+                (self._hash_token(token),)).fetchone()
         return int(row["attempts"]) if row else 0
 
     def account_of(self, token: str) -> str:
-        """只讀取挑戰綁定的賬號（供失敗審計 subject；不記 OTP／明文 IP）。"""
+        """只讀取挑戰綁定的賬號（供失敗審計 subject；不記 OTP／明文 IP）。
+
+        讀取用 ``contextlib.closing`` 顯式關閉連線，不依賴垃圾回收。
+        """
         if not isinstance(token, str) or not token:
             return ""
-        row = self._connect().execute(
-            "SELECT account_id FROM login_challenges WHERE token_hash=?",
-            (self._hash_token(token),)).fetchone()
+        with contextlib.closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT account_id FROM login_challenges WHERE token_hash=?",
+                (self._hash_token(token),)).fetchone()
         return str(row["account_id"]) if row else ""
 
     def prune(self, *, now: float | None = None) -> int:
         """清理已過期挑戰；回傳刪除筆數（可掛到既有會話清理週期）。"""
         moment = self._now() if now is None else float(now)
-        with self._connect() as connection:
+        with contextlib.closing(self._connect()) as connection:
             cursor = connection.execute(
                 "DELETE FROM login_challenges WHERE expires_at<=?", (moment,))
         return cursor.rowcount
