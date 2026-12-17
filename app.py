@@ -888,6 +888,13 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
     sessions = WebSessionStore(Path(database).parent / "auth.sqlite3")
     # P1：郵件 OTP 挑戰與登入會話同一個 auth 庫；token/OTP 只存哈希，明文不下盤。
     challenge_store = LoginChallengeStore(Path(database).parent / "auth.sqlite3")
+    # P3 衛生：每次啟動順手清一次過期挑戰（含哈希在內的資料不無限累積）。
+    # 失敗不阻止啟動：清理是最佳努力，正式維運另用 cli.py cleanup 並觀察輸出。
+    try:
+        challenge_store.prune()
+    except sqlite3.Error as exc:
+        print(f"[auth] 啟動清理過期挑戰失敗（{type(exc).__name__}），略過；"
+              "可改用 cli.py cleanup 重試。")
     oidc = oidc_client if oidc_client is not None else _oidc_client_from_env(runtime)
     auth_environment = dict(os.environ)
     session_ttl, _ = env_number(auth_environment, "GRANTFLOW_SESSION_ABSOLUTE_HOURS",

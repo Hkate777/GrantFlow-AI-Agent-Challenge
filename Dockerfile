@@ -19,10 +19,13 @@ COPY --chown=kkg:kkg . /app
 
 USER kkg
 
+# 安全預設：Host 頭只接受本機；對外部署必須由部署模板（deploy/fly.toml、
+# deploy/render.yaml）或 docker run -e GRANTFLOW_ALLOWED_HOSTS=<你的域名> 明確覆蓋。
+# 切勿在正式環境用 * ——那等於關閉 Host 頭校驗。
 ENV GRANTFLOW_HOST=0.0.0.0 \
     GRANTFLOW_PORT=8000 \
     GRANTFLOW_DB=/data/grantflow.sqlite3 \
-    GRANTFLOW_ALLOWED_HOSTS=* \
+    GRANTFLOW_ALLOWED_HOSTS=localhost,127.0.0.1 \
     GRANTFLOW_RATE_LIMIT_PER_MIN=120 \
     GRANTFLOW_AUTH_FAIL_LIMIT=10
 

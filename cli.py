@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -72,7 +73,39 @@ def _findings_by_app(findings) -> dict[str, list[dict]]:
     return mapping
 
 
+def cleanup_expired(db: str | Path | None = None) -> tuple[int, int]:
+    """清理過期挑戰與過期 Web 會話，回傳 ``(挑戰行數, 會話行數)``。
+
+    與 ``create_app`` 使用同一個 auth 庫：案例庫旁的 ``auth.sqlite3``。
+    兩支清理方法都冪等，重複執行只會回 0。
+    """
+    from kkg.login_guard import LoginChallengeStore
+    from kkg.session import WebSessionStore
+
+    database = Path(db or os.environ.get("GRANTFLOW_DB")
+                    or Path(__file__).parent / "output" / "grantflow.sqlite3")
+    auth_db = database.parent / "auth.sqlite3"
+    return LoginChallengeStore(auth_db).prune(), WebSessionStore(auth_db).purge_expired()
+
+
+def cleanup_main(argv: list[str] | None = None) -> None:
+    """``cli.py cleanup [--db <案例庫>]``：列印各自刪除行數。"""
+    parser = argparse.ArgumentParser(
+        prog="cli.py cleanup", description="清理過期登入挑戰與過期 Web 會話")
+    parser.add_argument("--db", default=os.environ.get("GRANTFLOW_DB", ""),
+                        help="案例庫路徑（預設 output/grantflow.sqlite3；"
+                             "同目錄 auth.sqlite3 為清理目標）")
+    options = parser.parse_args(argv)
+    challenges, sessions = cleanup_expired(options.db or None)
+    print(f"[cleanup] 已清理過期挑戰：{challenges} 行")
+    print(f"[cleanup] 已清理過期 Web 會話：{sessions} 行")
+
+
 def main() -> None:
+    # cleanup 是維運子命令：在既有旗標解析前攔截，其餘參數風格完全不變。
+    if sys.argv[1:2] == ["cleanup"]:
+        cleanup_main(sys.argv[2:])
+        return
     ap = argparse.ArgumentParser(description="GrantFlow - 申請評審與項目管理流程自動化Agent")
     ap.add_argument("--program", default="configs/program_demo.yaml")
     ap.add_argument("--apps", default="data/demo/applications")

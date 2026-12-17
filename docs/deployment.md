@@ -11,7 +11,7 @@
 | 容器 | `./scripts/start.sh docker` | 本機或自建伺服器一鍵啟動 |
 | 雲端 | 複製 `deploy/fly.toml` 或 `deploy/render.yaml` 後部署 | 需在異地隨時啟動、自動重啟 |
 
-本機模式只監聽 `127.0.0.1`，即使忘記設防火牆也不會直接暴露到公網。遠端與容器模式把監聽地址改為 `0.0.0.0`，必須同時設定 `GRANTFLOW_ALLOWED_HOSTS` 為實際對外域名。**遠端模式不會建立弱口令演示賬號**（demo/reviewer_demo/approver_demo/finance_demo）；若沿用本機資料庫，啟動時會自動停用這些賬號，並由 `GRANTFLOW_BOOTSTRAP_PASSWORD` 建立或保留管理員。
+本機模式只監聽 `127.0.0.1`，即使忘記設防火牆也不會直接暴露到公網。遠端與容器模式把監聽地址改為 `0.0.0.0`，必須同時設定 `GRANTFLOW_ALLOWED_HOSTS` 為實際對外域名。Dockerfile 的安全預設為 `GRANTFLOW_ALLOWED_HOSTS=localhost,127.0.0.1`（不再寫死 `*`）；直接 `docker run` 獨立跑鏡像時必須以 `-e GRANTFLOW_ALLOWED_HOSTS=<域名>` 顯式覆蓋，或使用已覆蓋的 `deploy/fly.toml`／`deploy/render.yaml` 模板，否則 Host 頭校驗會擋下外部請求。**遠端模式不會建立弱口令演示賬號**（demo/reviewer_demo/approver_demo/finance_demo）；若沿用本機資料庫，啟動時會自動停用這些賬號，並由 `GRANTFLOW_BOOTSTRAP_PASSWORD` 建立或保留管理員。
 
 容器資料寫入具名卷 `grantflow-data`，掛載點 `/data`；`grantflow.sqlite3`（個案）與 `auth.sqlite3`（帳號與工作階段）都在該目錄，重建容器不會遺失資料。備份時直接複製卷內檔案，並停止服務後操作以確保一致性。
 
@@ -209,6 +209,7 @@ Origin 檢查會以 `X-Forwarded-Proto` 與 `X-Forwarded-Host` 還原對外地�
 - 大量 429：檢查是否被反向代理還原成同一地址（例如未在代理設定 `X-Forwarded-For`），再考慮調高 `GRANTFLOW_RATE_LIMIT_PER_MIN`。
 - 大量 403：確認 Host、Origin 與 CIDR 設定是否與實際域名／網段一致。
 - 忘記管理員口令：停止服務後刪除 `auth.sqlite3` 並重新啟動，系統會以 `GRANTFLOW_BOOTSTRAP_PASSWORD` 重建初始帳號；此操作會清除所有本機帳號與工作階段，個案資料不受影響。
+- **過期資料清理**：每次啟動會自動清一次過期登入挑戰；正式維運建議每週執行 `python cli.py cleanup --db <案例庫路徑>`，同時清理過期登入挑戰與過期 Web 會話（輸出各別刪除行數）。用 cron 例如每週日凌晨：`0 3 * * 0 cd /opt/grantflow && python cli.py cleanup --db /data/grantflow.sqlite3`。
 
 ## 七、上線檢查清單
 

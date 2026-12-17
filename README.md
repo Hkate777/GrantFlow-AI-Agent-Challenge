@@ -210,6 +210,8 @@ python cli.py --region CN    # 中國內地（簡體，個人信息保護法／�
 ./scripts/start.sh test        # 一鍵執行全部測試
 ```
 
+> **直接 `docker run` 鏡像時**：Dockerfile 的 `GRANTFLOW_ALLOWED_HOSTS` 安全預設為 `localhost,127.0.0.1`，此時從其他機器以域名／IP 訪問會被 Host 校驗擋下（403），屬預期行為。對外部署**必須**明確覆蓋，例如 `docker run -e GRANTFLOW_ALLOWED_HOSTS=grantflow.example.edu.hk ...`，或直接使用已設定好的 `deploy/fly.toml`／`deploy/render.yaml` 模板；切勿用 `*` 關閉校驗。
+
 容器以非 root 用戶執行，資料寫入具名卷 `grantflow-data`（掛載於 `/data`），重建容器不會遺失個案與帳號。兩個健康端點供負載均衡器與容器協調器使用：`GET /healthz`（存活）與 `GET /readyz`（就緒，會檢查資料庫可讀寫，異常回 503）；兩者不含業務資料，亦不需登入。
 
 雲端範例設定置於 `deploy/`：`fly.toml`（Fly.io 香港區域 + 持久卷）與 `render.yaml`（Render Blueprint）。上線前把 app 名稱與域名換成自己的項目，並在平台後台設定 `GRANTFLOW_BOOTSTRAP_PASSWORD` 與 `GRANTFLOW_VAULT_PASS`。

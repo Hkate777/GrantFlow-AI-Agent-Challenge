@@ -144,7 +144,7 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify
 
 | 項目 | 結果 | 備註 |
 |---|---|---|
-| `python3.11 -m pytest tests -q` | **收集 670**；跨日時段裝 opencc 669 passed + 1 skipped，同日時段 667 + 3，缺 opencc 再減 2 | 2026-12-14 第二輪審評修復後實測；跳過浮動來源見 TEAM_HANDOFF §1（E2E、opencc 契約、港紐同日時區測試）；OIDC 測試的 3.11 語法錯誤已修復並全數納入 |
+| `python3.11 -m pytest tests -q` | **收集 730**；跨日時段裝 opencc 728 passed + 2 skipped，同日時段 726 + 4，缺 opencc 再減 2 | 2026-12-18 加固後實測（基準 `6306625`），跳過浮動來源：E2E 默認跳過、opencc 契約、港紐同日時區測試；跳過浮動來源見 TEAM_HANDOFF §1（E2E、opencc 契約、港紐同日時區測試）；OIDC 測試的 3.11 語法錯誤已修復並全數納入 |
 | 審計鏈 | 43 passed | 篡改、seal、並發、黃金向量、UTC 時刻 |
 | 計劃授權 | 53 passed | 跨計劃矩陣、角色白名單、重啟不復活 |
 | OIDC | 81 passed | 假 IdP、RS/ES/HS、iss 尾斜線、azp、HTTPS、PKCE |
