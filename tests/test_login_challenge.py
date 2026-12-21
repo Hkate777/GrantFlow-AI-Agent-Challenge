@@ -279,3 +279,89 @@ def test_via_otp_login_succeeded_includes_risk_summary(tmp_path):
     detail = rows[0][0]
     assert detail.startswith("via=otp risk=") and "reasons=" in detail
     assert "mode=always" in detail
+
+
+# ---------------------------------------------------------------------------
+# P2 加固：resend 併發鎖、每挑戰重發上限與賬號時間窗寄信總量
+# ---------------------------------------------------------------------------
+
+def test_resend_cooldown_and_per_challenge_limit(tmp_path):
+    """冷卻期擋連發；過了冷卻後最多重發 MAX_RESENDS_PER_CHALLENGE 次。"""
+    from kkg.login_guard import MAX_RESENDS_PER_CHALLENGE, RESEND_COOLDOWN
+    store = LoginChallengeStore(tmp_path / "auth.sqlite3")
+    token, _ = store.create("admin", now=1000.0)
+    # 冷卻期內重發被拒。
+    with pytest.raises(Exception) as exc:
+        store.resend(token, now=1000.0 + RESEND_COOLDOWN - 1)
+    assert "cooldown" in str(exc.value)
+    # 過冷卻後可重發，達上限後拒絕。
+    for i in range(MAX_RESENDS_PER_CHALLENGE):
+        store.resend(token, now=1000.0 + RESEND_COOLDOWN * (i + 1))
+    with pytest.raises(Exception) as exc:
+        store.resend(token, now=1000.0 + RESEND_COOLDOWN * (MAX_RESENDS_PER_CHALLENGE + 1))
+    assert "limit" in str(exc.value)
+
+
+def test_resend_concurrent_respects_cooldown(tmp_path):
+    """PoC：8 執行緒同時 resend， Barrier 同步，只能有 1 個通過冷卻。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from kkg.login_guard import RESEND_COOLDOWN
+    store = LoginChallengeStore(tmp_path / "auth.sqlite3")
+    token, _ = store.create("admin", now=1000.0)
+    threads = 8
+    barrier = threading.Barrier(threads)
+
+    def worker(_):
+        barrier.wait(timeout=10)
+        try:
+            store.resend(token, now=1000.0 + RESEND_COOLDOWN)
+            return "ok"
+        except Exception as exc:
+            if "cooldown" in str(exc) or "limit" in str(exc):
+                return "denied"
+            raise
+
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        results = list(pool.map(worker, range(threads)))
+    # BEGIN IMMEDIATE 串行化：第一個更新 last_sent_at 後，其餘全部讀到新值被擋。
+    assert results.count("ok") == 1, results
+    assert results.count("denied") == threads - 1
+    connection = sqlite3.connect(tmp_path / "auth.sqlite3")
+    try:
+        count = connection.execute(
+            "SELECT resend_count FROM login_challenges").fetchone()[0]
+    finally:
+        connection.close()
+    assert count == 1
+
+
+def test_send_count_in_window_and_total_cap(tmp_path):
+    """賬號時間窗總量：換 challenge（舊的先 void 釋放活躍名額）也擋得住轟炸。"""
+    from kkg.login_guard import MAX_MAILS_PER_ACCOUNT_WINDOW
+    store = LoginChallengeStore(tmp_path / "auth.sqlite3")
+    # 每次建立後立即 void，確保活躍數上限不先觸發，讓時間窗總量成為唯一約束。
+    for i in range(MAX_MAILS_PER_ACCOUNT_WINDOW):
+        token, _ = store.create("flood@victim", now=1000.0 + i)
+        store.void(token)
+    # 時間窗內已達上限：再建立應被拒（total cap 也套在 create 上）。
+    with pytest.raises(Exception) as exc:
+        store.create("flood@victim", now=1000.0 + MAX_MAILS_PER_ACCOUNT_WINDOW)
+    assert "limit" in str(exc.value)
+    assert store.send_count_in_window("flood@victim", window=600, now=1000.0 + 10) \
+        == MAX_MAILS_PER_ACCOUNT_WINDOW
+
+
+def test_resend_endpoint_throttling_uniform_429(tmp_path):
+    """端點層：冷卻期與轟炸上限命中時統一回 429 同一文案，不透露具體原因。"""
+    from kkg.login_guard import RESEND_COOLDOWN
+    client, tr = _app(tmp_path, mode="always")
+    resp = _login(client, "1.1.1.1")
+    assert resp.status_code == 202
+    ct = resp.json()["challenge_token"]
+    # 立即重發 → 冷卻期 → 429。
+    denied = client.post("/api/auth/login/resend", json={"challenge_token": ct})
+    assert denied.status_code == 429
+    assert denied.json()["detail"] == "暫時無法重發，請稍後再試。"
+    # 郵件只有首次那一封，沒有因被拒的重發而增加。
+    assert len(tr.messages) == 1

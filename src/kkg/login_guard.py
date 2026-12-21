@@ -192,15 +192,26 @@ def _local_hour(now_callable, tz: str | None) -> int:
 
 
 def is_remote(previous_region: str, current_region: str) -> bool:
-    """兩者均為「已知公網地點標籤」且不同才算异地。
+    """判斷是否異地登入，兼顧「不誤報」與「不 fail-open」。
 
-    含 unknown/local/private/空值一律回 False：本地開發、內網與無法判定時
-    不應干擾登入，也不應因粗判前綴剛好不同而製造大量誤報。
+    - 當前地點無法判定（current 含 unknown/local/private/空）→ False：本地
+      開發、內網與粗判不出來時不干擾登入，也不因前綴差異製造大量誤報。
+    - 上次是**本機**（prev=local）或**無基線**（prev 空）→ False：本機開發
+      豁免；首次登入沒有「已知地點」可比，建立基線即可。
+    - 上次是**粗判私網／未知基線**（prev=private/unknown）而當前為明確公網
+      → True（P2 修復 fail-open）：反向代理未開 trust_proxy 時 client_ip 取到
+      私網，基線被記成 private；若一律當安全，往後從任意公網登入都不挑戰，
+      new_location 二次驗證形同虛設。此情形下應把它當異地並挑戰一次。
+    - 兩者皆為已知公網標籤 → 不同即異地。
     """
     prev = (previous_region or "").strip()
     cur = (current_region or "").strip()
-    if prev in _KNOWN_SAFE or cur in _KNOWN_SAFE:
+    if cur in _KNOWN_SAFE:          # 當前地點不明：不誤報
         return False
+    if prev in {LOCAL_REGION, ""}:  # 本機豁免／首次無基線：建立基線即可
+        return False
+    if prev in {PRIVATE_REGION, UNKNOWN_REGION}:  # 粗判基線跳公網：須挑戰
+        return True
     return prev != cur
 
 
@@ -220,7 +231,8 @@ _CHALLENGES_SCHEMA = (
         attempts INTEGER NOT NULL DEFAULT 0,
         consumed INTEGER NOT NULL DEFAULT 0,
         last_sent_at REAL NOT NULL DEFAULT 0,
-        risk_note TEXT NOT NULL DEFAULT ''
+        risk_note TEXT NOT NULL DEFAULT '',
+        resend_count INTEGER NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX IF NOT EXISTS login_challenges_account ON login_challenges(account_id)",
     # 過期清理查詢（prune 的 DELETE ... WHERE expires_at<=?）走此索引，免全表掃描。
@@ -233,6 +245,12 @@ MAX_ATTEMPTS = 5
 # 異地登入，可無限給目標郵箱刷驗證碼郵件。達上限時 ``create`` 拋
 # ``ChallengeError("limit")``，端點層拒絕並記 challenge_limit_hit 審計。
 MAX_ACTIVE_PER_ACCOUNT = 3
+# P2 加固：單一挑戰最多重發次數（連同首次共 4 封），以及單一賬號在時間窗內
+# 的寄信總量上限。持有效口令者即便併發 resend 或換 IP 新建挑戰，也不能無限
+# 給目標郵箱刷驗證碼——兩道上限任一命中即回統一 limit 錯誤。
+MAX_RESENDS_PER_CHALLENGE = 3
+MAIL_WINDOW_SECONDS = 600
+MAX_MAILS_PER_ACCOUNT_WINDOW = 6
 DEFAULT_TTL_SECONDS = 600
 RESEND_COOLDOWN = 30  # 重發間隔（秒），避免轟炸收件匣。
 
@@ -271,6 +289,11 @@ class LoginChallengeStore:
                 connection.execute(
                     "ALTER TABLE login_challenges"
                     " ADD COLUMN risk_note TEXT NOT NULL DEFAULT ''")
+            if "resend_count" not in columns:
+                # P2 加固：每挑戰重發次數計數，配合 MAX_RESENDS_PER_CHALLENGE 限流。
+                connection.execute(
+                    "ALTER TABLE login_challenges"
+                    " ADD COLUMN resend_count INTEGER NOT NULL DEFAULT 0")
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,6 +308,34 @@ class LoginChallengeStore:
     @staticmethod
     def _now() -> float:
         return time.time()
+
+    def send_count_in_window(self, account_id: str, *, window: int = MAIL_WINDOW_SECONDS,
+                             now: float | None = None,
+                             connection: sqlite3.Connection | None = None) -> int:
+        """賬號在時間窗內的寄信總次數：每條挑戰的「首次 + 重發次數」。
+
+        只讀，不記 OTP／明文 IP。傳入 ``connection`` 時直接在既有交易上查詢，
+        避免 create/resend 的寫交易內重開連線造成 SQLite 鎖等待。
+        """
+        if not isinstance(account_id, str) or not account_id.strip():
+            return 0
+        moment = self._now() if now is None else float(now)
+        cutoff = moment - int(window)
+        key = account_id.strip().casefold()
+
+        def query(conn):
+            # created_at 欄宣告為 TEXT，Historical 資料把時間戳記存成字串；
+            # 用 CAST(... AS REAL) 強制數值比較，避免字串按字典序比對（"1000.0"
+            # < "406.0" 為真）導致時間窗計數永遠為 0。
+            row = conn.execute(
+                "SELECT COALESCE(SUM(1 + resend_count), 0) FROM login_challenges"
+                " WHERE account_id=? AND CAST(created_at AS REAL)>=?", (key, cutoff)).fetchone()
+            return int(row[0])
+
+        if connection is not None:
+            return query(connection)
+        with contextlib.closing(self._connect()) as own:
+            return query(own)
 
     def create(self, account_id: str, *, ip_hash: str = "", region: str = "",
                ttl: int = DEFAULT_TTL_SECONDS, now: float | None = None,
@@ -320,11 +371,18 @@ class LoginChallengeStore:
                 if int(active) >= MAX_ACTIVE_PER_ACCOUNT:
                     connection.rollback()
                     raise ChallengeError("limit")
+                # P2 加固：賬號時間窗寄信總量上限。擋住「換 IP 反覆新建挑戰」
+                # 的郵件轟炸——活躍數上限只管並發存在數，時間窗上限管總寄信次數。
+                sent = self.send_count_in_window(
+                    account_id, now=moment, connection=connection)
+                if sent >= MAX_MAILS_PER_ACCOUNT_WINDOW:
+                    connection.rollback()
+                    raise ChallengeError("limit")
                 connection.execute(
                     "INSERT INTO login_challenges"
                     " (token_hash, account_id, ip_hash, region, otp_hash, created_at,"
-                    "  expires_at, attempts, consumed, last_sent_at, risk_note)"
-                    " VALUES (?,?,?,?,?,?,?,0,0,?,?)",
+                    "  expires_at, attempts, consumed, last_sent_at, risk_note, resend_count)"
+                    " VALUES (?,?,?,?,?,?,?,0,0,?,?,0)",
                     (self._hash_token(token), account_id.strip().casefold(), ip_hash, region,
                      _otp_hash(token, otp), moment, moment + ttl, moment, risk_note or ""))
                 connection.commit()
@@ -342,27 +400,47 @@ class LoginChallengeStore:
 
         僅在挑戰未消費、未過期且通過冷卻期時允許；失敗拋 ``ChallengeError``。
         新 OTP 覆寫同一哈希（challenge token 不變），明文只回傳這一次。
+
+        P2 加固：檢查與更新包在 ``BEGIN IMMEDIATE`` 寫交易內——原先 SELECT
+        冷卻檢查與 UPDATE 分離，多執行緒同時 resend 會一起讀到舊的
+        last_sent_at 而全部通過冷卻（併發擊穿）；寫鎖串行化後只有第一個通過。
+        另加兩道轟炸上限：每挑戰重發次數、賬號時間窗寄信總量。
         """
         if not isinstance(token, str) or not token:
             raise ChallengeError("invalid")
         moment = self._now() if now is None else float(now)
         token_hash = self._hash_token(token)
         with contextlib.closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT * FROM login_challenges WHERE token_hash=?", (token_hash,)).fetchone()
-            if row is None:
-                raise ChallengeError("invalid")
-            if row["consumed"]:
-                raise ChallengeError("consumed")
-            if moment >= float(row["expires_at"]):
-                raise ChallengeError("expired")
-            if moment - float(row["last_sent_at"] or 0) < RESEND_COOLDOWN:
-                raise ChallengeError("cooldown")
-            otp = f"{secrets.randbelow(10 ** OTP_DIGITS):0{OTP_DIGITS}d}"
-            connection.execute(
-                "UPDATE login_challenges SET otp_hash=?, attempts=0, last_sent_at=?"
-                " WHERE token_hash=?",
-                (_otp_hash(token, otp), moment, token_hash))
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT * FROM login_challenges WHERE token_hash=?", (token_hash,)).fetchone()
+                if row is None:
+                    raise ChallengeError("invalid")
+                if row["consumed"]:
+                    raise ChallengeError("consumed")
+                if moment >= float(row["expires_at"]):
+                    raise ChallengeError("expired")
+                if moment - float(row["last_sent_at"] or 0) < RESEND_COOLDOWN:
+                    raise ChallengeError("cooldown")
+                if int(row["resend_count"]) >= MAX_RESENDS_PER_CHALLENGE:
+                    raise ChallengeError("limit")
+                # 時間窗總量：把即將發出的這一封也算進去（+1）。
+                sent = self.send_count_in_window(
+                    row["account_id"], now=moment, connection=connection)
+                if sent >= MAX_MAILS_PER_ACCOUNT_WINDOW:
+                    raise ChallengeError("limit")
+                otp = f"{secrets.randbelow(10 ** OTP_DIGITS):0{OTP_DIGITS}d}"
+                connection.execute(
+                    "UPDATE login_challenges"
+                    " SET otp_hash=?, attempts=0, last_sent_at=?, resend_count=resend_count+1"
+                    " WHERE token_hash=?",
+                    (_otp_hash(token, otp), moment, token_hash))
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
         return otp, float(row["expires_at"])
 
     def verify(self, token: str, otp: str, *, now: float | None = None) -> dict:

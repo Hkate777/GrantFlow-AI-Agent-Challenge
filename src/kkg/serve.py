@@ -223,12 +223,27 @@ _LOG_LOCK = threading.Lock()
 _SECRET_PATTERN = re.compile(r"(?i)(password|token|authorization|api[_-]?key)\s*=\s*\S+")
 
 
+def _mask_address_for_log(address: str) -> str:
+    """安全日誌的來源地址脱敏：IPv4 取 /24、IPv6 取 /48，其餘回 ``-``。
+
+    與審計庫「明文 IP 不落盤」的私隱契約一致——日誌同樣不記明文地址，只留
+    網段前綴供運維辨識來源（例如封鎖整個網段），代理模式下亦避免把攻擊者
+    偽造的 XFF 完整字串寫入檔案。
+    """
+    try:
+        peer = ipaddress.ip_address(address)
+        prefix = 24 if peer.version == 4 else 48
+        return str(ipaddress.ip_network(f"{peer}/{prefix}", strict=False))
+    except (ValueError, TypeError):
+        return "-"
+
+
 def security_event(directory: Path, kind: str, address: str, path: str, detail: str = "") -> None:
-    """寫入結構化安全日誌；絶不記錄請求內容、口令或授權頭。"""
+    """寫入結構化安全日誌；絶不記錄明文 IP、請求內容、口令或授權頭。"""
     record = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "event": kind,
-        "ip": address,
+        "ip": _mask_address_for_log(address),
         "path": path[:300],
     }
     if detail:

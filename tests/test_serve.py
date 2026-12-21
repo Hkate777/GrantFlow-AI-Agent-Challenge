@@ -81,6 +81,9 @@ def test_security_headers_and_log_redaction(tmp_path):
     assert "auth-failure" in text
     assert "password=secret" not in text
     assert "token=abc" not in text
+    # 明文 IP 不落盤：只記網段前綴（IPv4 /24、IPv6 /48），保留運維可操作性。
+    assert "192.0.2.1" not in text
+    assert "192.0.2.0/24" in text
 
 
 def test_health_endpoints_are_public_and_hardened(tmp_path):

@@ -50,16 +50,23 @@ def test_region_of_public_prefix_and_source_coarse():
     assert result["source"] == "coarse"
 
 
-# ---------- is_remote：含 unknown/local/private 不誤報 ----------
+# ---------- is_remote：本機豁免，但粗糙私網基線跳公網須挑戰（修 fail-open）----------
 
 @pytest.mark.parametrize("prev, cur, expected", [
     ("203.0.113.0/24", "198.51.100.0/24", True),
     ("203.0.113.0/24", "203.0.113.0/24", False),
+    # 上次正是本機（回環）：本機開發豁免，即使這次公網也不挑戰。
     ("local", "203.0.113.0/24", False),
-    ("private", "203.0.113.0/24", False),
-    ("unknown", "203.0.113.0/24", False),
+    # 首次登入（無基線）：建立基線，無「已知地點切換」可比，不挑戰。
     ("", "203.0.113.0/24", False),
+    # 粗判基線（私網／未知）而當前為明確公網：舊基線不可靠，須挑戰——
+    # 修復反向代理未開 trust_proxy 時基線記成 private 令 OTP 永不觸發的 fail-open。
+    ("private", "203.0.113.0/24", True),
+    ("unknown", "203.0.113.0/24", True),
+    # 當前地點不明（即使上次是公網）：不挑戰，避免誤報。
     ("203.0.113.0/24", "unknown", False),
+    ("203.0.113.0/24", "private", False),
+    ("203.0.113.0/24", "local", False),
 ])
 def test_is_remote_conservative(prev, cur, expected):
     assert lg.is_remote(prev, cur) is expected

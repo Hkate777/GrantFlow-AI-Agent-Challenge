@@ -2354,10 +2354,13 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
             otp, expires_at = challenge_store.resend(data.challenge_token)
         except ChallengeError as exc:
             reason = str(exc)
-            status = 429 if reason == "cooldown" else 401
+            # 冷卻期與轟炸上限（每挑戰重發次數／賬號時間窗總量）都屬限流，
+            # 統一回 429 與同一句通用文案，不透露「是哪一道上限命中」。
+            throttled = reason in {"cooldown", "limit"}
+            status = 429 if throttled else 401
             _audit_auth_event(request, "login_challenge_resend_denied",
                               actor_id=account_id, detail=f"reason={reason}")
-            raise HTTPException(status, "暫時無法重發，請稍後再試。" if status == 429
+            raise HTTPException(status, "暫時無法重發，請稍後再試。" if throttled
                                 else "挑戰已失效，請重新登入。") from exc
         email = auth_store.account_email(account_id)
         failure = _send_otp_mail(
