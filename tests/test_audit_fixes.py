@@ -154,6 +154,14 @@ def test_conflict_uses_structured_id_and_decline_allows_reviewed_materials(tmp_p
                           criteria={rule.name: rule.max_score for rule in program.criteria})]
     assert "prof. chan" in assess(scores, program, [conflict], pass_threshold=60)["active_conflicts"]
 
+    # 回歸：真實 Web 路徑下 reviewer_id 是登入帳號 ID（如 reviewer_demo），
+    # 但 conflict_rules 的鍵是顯示名「Prof. Chan」。衝突比對必須同時覆蓋
+    # 顯示名鍵，否則活躍衝突恆為空——利益衝突自動偵測形同虛設。
+    web_score = [ReviewScore(reviewer="Prof. Chan", reviewer_id="reviewer_demo",
+                             criteria={rule.name: rule.max_score for rule in program.criteria})]
+    assert "prof. chan" in assess(web_score, program, [conflict],
+                                  pass_threshold=60)["active_conflicts"]
+
     missing = Finding(FindingType.MISSING, Severity.ERROR, "缺附件", needs_human=True)
     valid = [ReviewScore(reviewer=name, reviewer_id=name,
                          criteria={rule.name: rule.max_score for rule in program.criteria})

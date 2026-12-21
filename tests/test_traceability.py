@@ -126,6 +126,14 @@ def test_deterministic_score_and_missing_values():
     assert set(partial.missing) == {"可行性", "團隊能力", "社會價值"}
     assert "缺失" in score_markdown(partial)
     assert validate_program_weights(prog).ok  # 現有配置在 relative 模式下通過
+    # 越界分數（負數／超出 max_score）視為無效維度，不得產出虛高總分。
+    out_of_range = deterministic_score(
+        {"創新性": 9999, "可行性": 20, "團隊能力": 18, "社會價值": 16}, prog)
+    assert out_of_range.total is None
+    assert "創新性" in out_of_range.missing
+    negative = deterministic_score(
+        {"創新性": -5, "可行性": 20, "團隊能力": 18, "社會價值": 16}, prog)
+    assert negative.total is None and "創新性" in negative.missing
 
 
 # ---------- ③ 評測框架 ----------

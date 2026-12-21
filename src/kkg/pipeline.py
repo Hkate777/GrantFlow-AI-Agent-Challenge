@@ -18,7 +18,6 @@ from .check import check_completeness, detect_duplicates
 from .extract import anomaly_scan, cross_verify, extract_fields
 from .guard import injection_findings, scan_prompt_injection
 from .semantic_guard import scan_semantic, semantic_findings
-from .ingest import ingest_dir
 from .llm import LLM, get_llm
 from .models import Application, AuditTrail, Finding, Milestone, ReviewScore
 from .privacy import Redactor

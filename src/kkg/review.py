@@ -166,8 +166,19 @@ def assess(scores: list[ReviewScore], program: Program, findings: list[Finding],
     conflicted = {identity_key(getattr(finding, "subject_id", "") or finding.detail)
                   for finding in findings if finding.finding_type == FindingType.CONFLICT
                   and (getattr(finding, "subject_id", "") or finding.detail)}
-    scored_by = {identity_key(score.reviewer_id) if score.reviewer_id else identity_key(score.reviewer)
-                 for score in scores if isinstance(score.reviewer, str)}
+    # 衝突規則的鍵可能是顯示名（如舊設定「Prof. Chan」），而 Web 工作台的評分
+    # 以登入帳號 ID 綁定 reviewer_id（如 reviewer_demo）。兩者若能對應，上一行
+    # 的 subject_id 與下一行的 reviewer_id 才會相等。顯示名與帳號 ID 用不同鍵，
+    # 單取 reviewer_id 會令活躍衝突恆空。因此同時納入「顯示名鍵」與「帳號 ID
+    # 鍵」——只要任一命中即視為該評審有衝突，覆蓋 CLI 舊資料（僅顯示名）與
+    # Web 嚴身份（顯示名＋帳號 ID）兩條路徑。
+    scored_by: set[str] = set()
+    for score in scores:
+        if not isinstance(score.reviewer, str):
+            continue
+        scored_by.add(identity_key(score.reviewer))
+        if isinstance(score.reviewer_id, str) and score.reviewer_id.strip():
+            scored_by.add(identity_key(score.reviewer_id))
     active_conflicts = sorted(conflicted & scored_by)
     # P1-04：工作流個案的活躍（未迴避）指派；與分數人數共同決定是否已可進入評分。
     active_assignments = [row for row in (assignments or []) if row.get("status") != "recused"]
@@ -198,8 +209,16 @@ def assess(scores: list[ReviewScore], program: Program, findings: list[Finding],
     # 否決代表人工裁定「不通過」：缺材料/資格問題可在完成複議記錄後否決；
     # 評分本身無效、人數不足或評審未指派齊全時仍需先完成評審程序，不能跳過。
     procedural_holds = {"invalid_scores", "insufficient_reviews", "pending_scores", "pending_assignment"}
+    # 缺材料（needs_materials）是實質缺陷：即便沒有評分（pending_scores）或
+    # 評審人數不足（insufficient_reviews），經人工覆核後也應可否決，否則個案
+    # 永久掛起——沒有人會為一個缺材料的申請補評分。這兩類程序性 hold 只在
+    # 沒有實質缺陷時才阻止否決；invalid_scores／pending_assignment 仍一如既往
+    # 必須先完成程序。
+    effective_holds = set(holds)
+    if "needs_materials" in effective_holds:
+        effective_holds -= {"pending_scores", "insufficient_reviews"}
     decline_allowed = (not holds) or (
-        reviewed and not active_conflicts and not procedural_holds.intersection(holds))
+        reviewed and not active_conflicts and not procedural_holds.intersection(effective_holds))
     return {**result, "holds": holds, "status": holds[0] if holds else "awaiting_decision",
             "approval_allowed": not holds and total is not None and total >= pass_threshold,
             "decline_allowed": decline_allowed,

@@ -6,7 +6,7 @@ import json
 import sqlite3
 import uuid
 from contextvars import ContextVar
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path

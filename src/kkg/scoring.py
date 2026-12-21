@@ -124,7 +124,11 @@ def deterministic_score(scores: dict[str, float], program: Program, *,
     missing: list[str] = []
     for rule in program.criteria:
         raw = scores.get(rule.name)
-        if raw is None or type(raw) not in {int, float} or not math.isfinite(raw):
+        # 越界分數（負數或大到離譜）與缺失同樣視為無效維度：既不補零，也不
+        # 讓單一維度（如 raw=9999 而 max_score=30）把百分制總分拉到上萬分。
+        invalid = (raw is None or type(raw) not in {int, float}
+                   or not math.isfinite(raw) or raw < 0 or raw > rule.max_score)
+        if invalid:
             missing.append(rule.name)
             steps.append(ScoreStep(rule.name, None, rule.max_score,
                                    weights.normalized[rule.name], None))

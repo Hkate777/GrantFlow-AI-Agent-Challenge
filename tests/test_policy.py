@@ -82,3 +82,18 @@ def test_program_rejects_zero_score_range(tmp_path):
 def test_web_default_model_stays_local_with_a_key_in_environment(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "unused-test-value")
     assert isinstance(get_llm("auto"), MockLLM)
+
+
+def test_needs_materials_can_be_declined_without_scores():
+    """缺材料個案即使無評分（pending_scores）也應可否決，避免個案永久掛起。"""
+    from kkg.models import Finding, FindingType, Severity
+    from kkg.review import assess
+    from kkg.program import Program
+    from pathlib import Path
+    prog = Program.load(Path(__file__).resolve().parents[1] / "configs" / "program_demo.yaml")
+    missing = Finding(FindingType.MISSING, Severity.ERROR, "缺附件", needs_human=True)
+    result = assess([], prog, [missing], pass_threshold=60, reviewed=True)
+    assert "needs_materials" in result["holds"]
+    assert result["decline_allowed"] is True
+    # 通過仍不允許（缺材料不該通過）。
+    assert result["approval_allowed"] is False
