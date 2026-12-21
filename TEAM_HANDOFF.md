@@ -4,7 +4,7 @@
 >
 > 更新日期：2026-12-04 ｜ **主線 `main`**（整合、安全、字形、角色矩陣、可追溯模組、Web 可追溯分頁與語義注入偵測、評審指派、收件回執、通知派發、真盲評強化（`blind.py`）、個案級授權，以及**企業級信任（OIDC／會話／計劃授權／審計鏈／遷移 CLI）**都已併入 `main`）
 >
-> **最新進度（2026-12-17，登入路徑加固四項＋衛生收尾，基線 `afff72b`）**：不改功能契約、`GRANTFLOW_LOGIN_VERIFY` 三檔預設不變。①性能：`audit_events` 增 `idx_audit_action_subject(action, subject)`（`_last_success_region` 每次登入免全表掃描）、`login_challenges` 增 `login_challenges_expires(expires_at)`（prune 走索引），均隨 `ensure_schema` 冪等建立，`tests/test_audit_indexes.py` 以 `EXPLAIN QUERY PLAN` 證明。②OIDC 挑戰 token 改走 URL fragment：回調導向 `/login#challenge=<token>`（fragment 不進伺服器存取日誌），前端改讀 `location.hash` 並即時清地址欄；專項測試斷言 token 永不出現在任何響應 query。③每賬號活躍挑戰上限 3 個（`MAX_ACTIVE_PER_ACCOUNT`）：達限時本地與 OIDC 兩路均回 `401` 統一文案（與驗證碼失敗同語義）、不再寄新郵件（防郵件轟炸），記 `challenge_limit_hit` 審計；消費／過期即釋放名額。④非辦公時段按賬號時區：新增 `GRANTFLOW_LOGIN_TIMEZONE`（預設空＝伺服器本地時區，行為不變；無效時區自動降級）。衛生收尾：`via=otp` 的 `login_succeeded` 補上與本地路徑一致的風險分摘要（`login_challenges` 冪等補 `risk_note` 列）；`fail_count`／`account_of` 與挑戰 store 各讀寫一律 `contextlib.closing` 顯式關連線。新增 `tests/test_login_hardening.py` 等；全量收集 **730 項**（跨日時段 728 passed + 2 skipped），零失敗；單一測試口徑見 §1。提交拆兩個 commit 便於回滾：性能索引一個、token 傳遞＋賬號上限＋時區一個。
+> **最新進度（2026-12-17，登入路徑加固四項＋衛生收尾，基線 `afff72b`）**：不改功能契約、`GRANTFLOW_LOGIN_VERIFY` 三檔預設不變。①性能：`audit_events` 增 `idx_audit_action_subject(action, subject)`（`_last_success_region` 每次登入免全表掃描）、`login_challenges` 增 `login_challenges_expires(expires_at)`（prune 走索引），均隨 `ensure_schema` 冪等建立，`tests/test_audit_indexes.py` 以 `EXPLAIN QUERY PLAN` 證明。②OIDC 挑戰 token 改走 URL fragment：回調導向 `/login#challenge=<token>`（fragment 不進伺服器存取日誌），前端改讀 `location.hash` 並即時清地址欄；專項測試斷言 token 永不出現在任何響應 query。③每賬號活躍挑戰上限 3 個（`MAX_ACTIVE_PER_ACCOUNT`）：達限時本地與 OIDC 兩路均回 `401` 統一文案（與驗證碼失敗同語義）、不再寄新郵件（防郵件轟炸），記 `challenge_limit_hit` 審計；消費／過期即釋放名額。④非辦公時段按賬號時區：新增 `GRANTFLOW_LOGIN_TIMEZONE`（預設空＝伺服器本地時區，行為不變；無效時區自動降級）。衛生收尾：`via=otp` 的 `login_succeeded` 補上與本地路徑一致的風險分摘要（`login_challenges` 冪等補 `risk_note` 列）；`fail_count`／`account_of` 與挑戰 store 各讀寫一律 `contextlib.closing` 顯式關連線。新增 `tests/test_login_hardening.py` 等；全量收集 **730 項**（跨日時段 728 passed + 2 skipped），零失敗；單一測試口徑見 §1。2026-12-21 審評修復後收集 **737 項**（+7），零失敗。提交拆兩個 commit 便於回滾：性能索引一個、token 傳遞＋賬號上限＋時區一個。
 > **上一輪進度（2026-12-15，異地登入 OTP ＋ Excel 公式注入，遠端 `afff72b`）**：新增 `src/kkg/login_guard.py`（IP 哈希／網段脫敏／地點粗判／異地判定／風險評分／郵件 OTP 挑戰 store）。P0 登入 IP 留痕：兩套會話表（`sessions`、`web_sessions`）冪等補 `created_ip_hash`／`created_region`，本地口令與 OIDC 成功、拒絕事件皆記 ip_hash＋region，異地寫 `login_new_location` 審計，明文 IP 不落庫、回環豁免。P1 二次驗證：`GRANTFLOW_LOGIN_VERIFY`（`off`／`new_location`／`always`，預設 off）控制；`/api/auth/login` 經 `decide()` 判定後回 `202`＋challenge token 並寄 OTP，新增 `/api/auth/login/verify` 與 `/api/auth/login/resend`（30 秒冷卻、5 次鎖定），OIDC 回調同樣過閘門（`email_verified` 不替代地點挑戰）；前端 `web/app.js` 新增 OTP 對話框，challenge token 只存內存。寄信失敗／無電郵 fail-closed 回 503，絕不降級放行。P2 風險分寫審計詳情；GeoIP 為可選依賴、缺庫粗判。獨立修復：`src/kkg/export.py` 阻擋 Excel 公式注入。該輪共 40 項新測試，全量零失敗；已推送遠端。
 > **現況如實（推送與 CI）**：2026-12-04 兩線合併（隊友線 8 個提交＋企業信任線 56 個提交）後已推送；2026-12-05 起 `main` 為 `a32d6d1`（前端質感精修與系統管理頁）。2026-12-08 核對：本地與 `origin/main` 一致、工作樹乾淨。推送前請先 `git fetch origin` 確認遠端；確切 HEAD 以 `git rev-parse HEAD` 為準，不在本文件寫死 SHA 以免自我過期；遠端 CI 結果以 GitHub 為準。
 > 倉庫：https://github.com/Hkate777/GrantFlow-AI-Agent-Challenge （舊名 KK_Garden，GitHub 自動重定向）
@@ -14,7 +14,7 @@
 
 > 最新進度（2026-11-21）：`main` 已由上而下串接：字形標準化引擎、安全護欄與加密密鑰環、權限角色矩陣 P0-07（隊友提交）、追蹤去 emoji 與日韓字形糾正、地區時區支援（當地今天判定）。提交歷史已重寫以 corrected 作者身份（`KK_ZHONG <hellokate757@gmail.com>`），並已加入五項可追溯與質量閉環模組、把它們接入 Web 工作台「可追溯」分頁與語義注入偵測。版本號維持 v1.1.0（v1.2.0 已移除，安全/角色/時區改動不單獨發版，依約不急於升版）。
 >
-> **最新進度（2026-12-13）**：主線 `013301d` 合併「企業信任線」與「評審獨立／個案授權線」，並修復本輪審評發現的問題：收件回執端點補回個案可見性閘門（此前漏傳 `viewer`/`grants`，空白單下非管理員仍可讀到申請人 PII）；OIDC 測試的 Python 3.11 語法錯誤修復，81 項恢復收集；通知體系的讀寫端點補上個案級白名單閘門（此前只做計劃級授權，空白單下經辦仍可讀通知草稿的申請人電郵與派發通知）；文檔測試計數統一為收集 670 項（**2026-12-13 歷史口徑**；現況為 730，見 §1）。現況以 §1 表格為準：企業信任線已落地 OIDC Authorization Code＋PKCE、JWKS `kid` 輪換、服務端會話（SHA-256 入庫＋雙過期）、CSRF 雙提交、計劃級成員授權與只追加審計哈希鏈；個案級授權的讀寫閘門覆蓋全部讀寫端點與通知端點。**第二輪審評（2026-12-14，基準 `416aede`）**：批次通知端點的「不存在 vs 不可見」統一整批 404（防枚舉側信道，單案通知端點同時把個案閘提到角色閘之前）；`_require_case_visible` 回傳詳情供執行階段復用，批次每案少兩次 payload 解析；個案清單與通知佇列的全表過濾路徑加文檔化性能預算（規模上限與 SQL 下推條件見 `CaseStore.list`／`Workspace.notices` docstring 與 `docs/deployment.md`）；批次端點 TOCTOU 窗口按已知限制文檔化。**UI 審查修復（2026-12-14）**：`web/app.js` 的 `api()` 在 `try` 內重新宣告 `headers`，內層遮蔽令 Bearer 會話的所有 GET（`/api/auth/me`、個案清單等）丟失 `Authorization` —— 瀏覽器登入後整個工作台一直顯示「請先登入」；已合併為單一請求頭物件（Bearer＋CSRF 同源）。另有三項界面人因修整：簽發要求面板在「評分已達標但指派不足」時文案與徽章互相矛盾，改為明確指向「評審指派與利益申報」補指派，徽章直接寫出欠多少；「規則通過」徽章色調 `ok`→`success`（與通知色調統一）；手機版指標卡改 2×2 佈局。以上經 Playwright 端到端驗證（UI 登入對話框 → 列表／個案／管理頁全綠），`Windows 一鍵啟動包` 內 `web/` 兩檔已同步。以下 11-22 條目保留作歷史軌跡。
+> **最新進度（2026-12-13）**：主線 `013301d` 合併「企業信任線」與「評審獨立／個案授權線」，並修復本輪審評發現的問題：收件回執端點補回個案可見性閘門（此前漏傳 `viewer`/`grants`，空白單下非管理員仍可讀到申請人 PII）；OIDC 測試的 Python 3.11 語法錯誤修復，81 項恢復收集；通知體系的讀寫端點補上個案級白名單閘門（此前只做計劃級授權，空白單下經辦仍可讀通知草稿的申請人電郵與派發通知）；文檔測試計數統一為收集 670 項（**2026-12-13 歷史口徑**；現況為 737，見 §1）。現況以 §1 表格為準：企業信任線已落地 OIDC Authorization Code＋PKCE、JWKS `kid` 輪換、服務端會話（SHA-256 入庫＋雙過期）、CSRF 雙提交、計劃級成員授權與只追加審計哈希鏈；個案級授權的讀寫閘門覆蓋全部讀寫端點與通知端點。**第二輪審評（2026-12-14，基準 `416aede`）**：批次通知端點的「不存在 vs 不可見」統一整批 404（防枚舉側信道，單案通知端點同時把個案閘提到角色閘之前）；`_require_case_visible` 回傳詳情供執行階段復用，批次每案少兩次 payload 解析；個案清單與通知佇列的全表過濾路徑加文檔化性能預算（規模上限與 SQL 下推條件見 `CaseStore.list`／`Workspace.notices` docstring 與 `docs/deployment.md`）；批次端點 TOCTOU 窗口按已知限制文檔化。**UI 審查修復（2026-12-14）**：`web/app.js` 的 `api()` 在 `try` 內重新宣告 `headers`，內層遮蔽令 Bearer 會話的所有 GET（`/api/auth/me`、個案清單等）丟失 `Authorization` —— 瀏覽器登入後整個工作台一直顯示「請先登入」；已合併為單一請求頭物件（Bearer＋CSRF 同源）。另有三項界面人因修整：簽發要求面板在「評分已達標但指派不足」時文案與徽章互相矛盾，改為明確指向「評審指派與利益申報」補指派，徽章直接寫出欠多少；「規則通過」徽章色調 `ok`→`success`（與通知色調統一）；手機版指標卡改 2×2 佈局。以上經 Playwright 端到端驗證（UI 登入對話框 → 列表／個案／管理頁全綠），`Windows 一鍵啟動包` 內 `web/` 兩檔已同步。以下 11-22 條目保留作歷史軌跡。
 >
 > **進度（2026-11-22，P1-04 評審獨立性工作流）**：個案級**評審指派**（經辦）→ **利益衝突申報**（有衝突即迴避並移除其評分，審計留痕）→ **身份綁定的獨立評分**（`POST /scores` 服務端強制評委名=登入賬號、按 `reviewer_id` upsert）→ **盲評投影**（評審簽發前只見自己的評分與狀態，簽發後解除）→ 新狀態 **`pending_assignment`（待指派評審）**；批量評分 PUT 保留為本機演示/管理員更正通道（遠端模式本就強制綁定）。新增演示賬號 `reviewer2_demo`（評審乙，僅本機演示模式，舊安裝冪等補建）。前端按角色顯隱（我的評審任務/指派面板/申報表單），服務端始終為硬閘。移植說明：本輪在隊友重寫後的 `main` 之上落實，沿用其 `reviewer_id` 命名與遠端/演示雙模式設計。**其後隊友線強化為真盲評（`kkg/blind.py`）**：評審所見的申請人身份（機構/電郵/團隊/檔名）一律代號化（`Applicant X`），衝突判定由服務端規則自動比對，不依賴申報自覺。
 
@@ -28,7 +28,7 @@ GrantFlow 對應「智賦香江」場景 ⑯「申請評審與項目管理流程
 
 | 項目 | 現況 |
 |---|---|
-| 測試 | **收集 730 項（`python3.11 -m pytest tests --collect-only -q`，全倉單一口徑）**；通過／跳過數隨環境浮動，浮動來源有三：E2E 默認跳過（設 `GRANTFLOW_E2E=1` 才跑）；缺 opencc 時 2 項契約測試跳過；**香港與紐約同處一個日曆日時 2 項時區跨日測試自動跳過**（`tests/test_timezone.py` 的日期判定在跨日時段才有意義）。2026-12-18 實測（基準 `6306625`）：跨日時段裝 opencc 為 **728 passed + 2 skipped**，同日時段為 **726 passed + 4 skipped**；缺 opencc 再各減 2 項。OIDC 測試的 Python 3.11 語法錯誤已修復，81 項全數納入；vault 檔案權限位在 POSIX 環境通過。含兩線全部回歸：`test_assignments`／`test_case_scope`／`test_write_scope_bypass`／`test_bulk_score_bypass`／`test_blind_review`／`test_blind_api_leaks`／`test_page_consistency`／`test_migration`／`test_receipt`／`test_notice*`／`test_oidc`／`test_session`／`test_access`／`test_audit_chain`／`test_enterprise_api` |
+| 測試 | **收集 737 項（`python3.11 -m pytest tests --collect-only -q`，全倉單一口徑）**；通過／跳過數隨環境浮動，浮動來源有三：E2E 默認跳過（設 `GRANTFLOW_E2E=1` 才跑）；缺 opencc 時 2 項契約測試跳過；**香港與紐約同處一個日曆日時 2 項時區跨日測試自動跳過**（`tests/test_timezone.py` 的日期判定在跨日時段才有意義）。2026-12-21 審評修復後新增 7 項（利益衝突、resend 併發／總量、fail-open、缺材料否決、越界評分、日誌脱敏），全量零失敗；2026-12-18 歷史實測（基準 `6306625`，收集 730）：跨日時段裝 opencc 為 **728 passed + 2 skipped**，同日時段為 **726 passed + 4 skipped**；缺 opencc 再各減 2 項。OIDC 測試的 Python 3.11 語法錯誤已修復，81 項全數納入；vault 檔案權限位在 POSIX 環境通過。含兩線全部回歸：`test_assignments`／`test_case_scope`／`test_write_scope_bypass`／`test_bulk_score_bypass`／`test_blind_review`／`test_blind_api_leaks`／`test_page_consistency`／`test_migration`／`test_receipt`／`test_notice*`／`test_oidc`／`test_session`／`test_access`／`test_audit_chain`／`test_enterprise_api` |
 | 語言檢查 | 通過（OpenCC `s2hk` 警告模式；`data/demo` 舊簡體輸入已豁免；新增檔案只觸發「查閱→查閲」同類誤判） |
 | Web 冒煙 | `/`、`app.js`、`styles.css`、`/api/program`、`/api/regions`、`/api/cases` 全 200 |
 | 兩線整合 | 已完成：Web 工作台線 + 多地區/隱私/導出線合併（見 §2） |
@@ -84,7 +84,7 @@ git fetch origin; git switch main             # 新工作從 main 開分支
 
 # 依賴：Python 3.11（CI 與本次實測）；opencc 為可選（語言檢查用）
 python -m pip install -r requirements.txt
-python3.11 -m pytest tests -q                 # 收集 730（單一口徑）；跳過數隨 opencc、E2E 與港紐是否同日浮動，詳見 §1
+python3.11 -m pytest tests -q                 # 收集 737（單一口徑）；跳過數隨 opencc、E2E 與港紐是否同日浮動，詳見 §1
 python scripts/check_language.py              # 應通過（警告模式）
 
 # Web 工作台（獨立臨時 DB）
@@ -117,7 +117,7 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify   # 
 
 | 保留自 main 線 | 移植自工作台線 |
 |---|---|
-| 多地區審查引擎（16 個地區 YAML + `region.py`） | **完整 Web 工作台**：收件/補件/評分/複議/人工簽發/台帳/審計 |
+| 多地區審查引擎（15 個地區 YAML + `region.py`） | **完整 Web 工作台**：收件/補件/評分/複議/人工簽發/台帳/審計 |
 | intake 與評審包的**隱私去識別化**（Redactor） | 存儲層（事務/版本衝突/提交冪等） |
 | 多模型接入（OpenAI/Claude/Gemini） | `EvidenceSpan` 證據結構 + `parse_hkd` 金額解析 |
 | Excel 導出、量化基準、v1.0.0 說明 | 12 個測試檔（含 AppTest 風格的 workspace API 測試） |
@@ -165,7 +165,7 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify   # 
 提交規範：commit 用繁體中文補英文前綴（`feat:`/`fix:`/`docs:`）；禁止提交 `.env`、任何本地 DB（`output/` 已被忽略）、任何真實機構資料；改 `Program`/`check.py`/`review.py` 必須附全套測試與語言檢查結果。推送前必先 `git fetch origin` 確認遠端 SHA（見 §2 第 5 點教訓）；git 的 GnuTLS 後推送不穩時改用 GitHub Git Data API。`main` 已打 `v1.0.0`/`v1.1.0` tag。正式版本變更走 PR + 新 tag，不急於升版。
 
 **PR 檢查清單**：
-- [ ] `python3.11 -m pytest tests -q` 收集 730；跳過數隨 opencc、E2E 與港紐是否同日浮動（詳見 §1），以「收集數一致且零 failed」為驗收標準
+- [ ] `python3.11 -m pytest tests -q` 收集 737；跳過數隨 opencc、E2E 與港紐是否同日浮動（詳見 §1），以「收集數一致且零 failed」為驗收標準
 - [ ] `node --check web/app.js` 通過；涉及界面者另跑 `GRANTFLOW_E2E=1 python -m pytest tests/test_browser_e2e.py -q`
 - [ ] `scripts/check_language.py` 通過/無新增警告
 - [ ] CLI 煙測 + Web 冒煙各跑一次
@@ -291,7 +291,7 @@ configs/campus_pilot.yaml     校園試點計劃（第二套規則）
 configs/regions/*.yaml        15 地區配置
 web/                  前端（app.js/index.html/styles.css）；頂欄顯示姓名／角色／計劃數與登出，403 文案與無成員計劃的空狀態，Bearer 登入對話框
 scripts/              check_language.py / benchmark.py / pitch_demo.py / vault_cli.py / migrate_cases.py（舊個案快照回填：備份＋verify＋審計） / migrate.py＋eval_semantic.py（模組化遷移與語義評估） / migrate_enterprise.py（企業信任遷移：成員回填＋創世審計＋覆核，預設 dry-run） / notice_worker.py（獨立通知 worker：常駐或 --once，結果回寫個案審計，--transport file 只寫 outbox、不查環境）
-tests/                730 項測試（收集數；通過／跳過隨 opencc 與 E2E 環境浮動，詳見 §1；兩線全部回歸：test_roles/test_security/test_assignments/test_case_scope/test_write_scope_bypass/test_bulk_score_bypass/test_blind_*/test_page_consistency/test_migration/test_receipt/test_notice*/test_oidc/test_session/test_access/test_audit_chain/test_enterprise_api…；test_browser_e2e 默認 skip，設 GRANTFLOW_E2E=1 才跑）
+tests/                737 項測試（收集數；通過／跳過隨 opencc 與 E2E 環境浮動，詳見 §1；兩線全部回歸：test_roles/test_security/test_assignments/test_case_scope/test_write_scope_bypass/test_bulk_score_bypass/test_blind_*/test_page_consistency/test_migration/test_receipt/test_notice*/test_oidc/test_session/test_access/test_audit_chain/test_enterprise_api…；test_browser_e2e 默認 skip，設 GRANTFLOW_E2E=1 才跑）
 docs/                 architecture.md / deployment.md / proposal-outline.md / RELEASE_NOTES_v1.0~v1.1
 Dockerfile / docker-compose.yml  非 root 容器、/data 持久卷、健康檢查
 deploy/               fly.toml / render.yaml 雲端部署範例
@@ -301,7 +301,7 @@ deploy/               fly.toml / render.yaml 雲端部署範例
 
 ## 10. 接手第一天建議
 
-1. `git switch main && git pull` → `python3.11 -m pytest tests -q`（收集 730；跳過數隨 opencc、E2E 與港紐是否同日浮動，詳見 §1；E2E 另設 `GRANTFLOW_E2E=1` 才跑）；異地啟動見 `docs/deployment.md`。
+1. `git switch main && git pull` → `python3.11 -m pytest tests -q`（收集 737；跳過數隨 opencc、E2E 與港紐是否同日浮動，詳見 §1；E2E 另設 `GRANTFLOW_E2E=1` 才跑）；異地啟動見 `docs/deployment.md`。
 2. **企業信任**：先跑 `python scripts/migrate_enterprise.py --db <你的庫>` 看 dry-run 計畫，再 `--apply`、`--verify`（應回 0）；之後才啟動服務，並以不同角色驗證「看不到非成員計劃」。本機演示模式未配置 OIDC，仍以 Basic／`/api/auth/login` 取得身份。
 3. 起 Web 工作台（臨時 DB），用不同角色賬號登入，驗證角色矩陣與**個案級授權**：operator 可收件但不可簽發、approver 才可簽發、finance 才可動台帳；reviewer 未獲指派時列表為空、直接開未指派個案應 403。
 4. 載入示範申請，檢查 002 的「待複議」狀態、評審包導出、字形審計端點 `/api/script/audit` 與安全掃描 `/api/security/scan`。

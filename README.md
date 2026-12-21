@@ -239,7 +239,7 @@ python cli.py --region CN    # 中國內地（簡體，個人信息保護法／�
 防護要點：
 
 - **速率限制**：每地址滑動窗口限流，超限回 429 並附 `Retry-After`；健康端點不計入限流。
-- **失敗封鎖**：連續 401/403 達閾值即臨時封鎖該地址，事件寫入 `output/security.log`（只記時間、事件、地址、路徑與狀態碼；口令、憑據與請求內容一律不記，且對 `password=`/`token=` 等形式再作遮蔽）。
+- **失敗封鎖**：連續 401/403 達閾值即臨時封鎖該地址，事件寫入 `output/security.log`（只記時間、事件、來源網段前綴、路徑與狀態碼；明文 IP、口令、憑據與請求內容一律不記，且對 `password=`/`token=` 等形式再作遮蔽）。
 - **來源約束**：Host 白名單、寫入的 Origin 同源檢查、可選 CIDR 白名單、請求大小上限，配合 CSP、X-Frame-Options、Referrer-Policy、HSTS 等安全響應頭。
 - **代理感知**：只有在 `GRANTFLOW_TRUST_PROXY=true` 時才讀取 `X-Forwarded-For` 的最右值；直接對外服務時一律以 TCP 對端為準，防止偽造標頭繞過封鎖。
 - **持久化與重啟**： SQLite 資料庫與驗證資料庫同置於掛載目錄，容器或機器重啟後個案、帳號與工作階段設定保持一致。
@@ -323,7 +323,7 @@ flowchart LR
 │   ├── export_summary.py       # 匯出評審總覽 Excel
 │   ├── vault_cli.py            # 加密密鑰環管理（set/get/list/delete/verify）
 │   └── pitch_demo.py           # 一鍵生成決賽演示全套物料：output/pitch/
-├── tests/                      # 670 項端到端測試（收集數為穩定口徑；通過／跳過隨 opencc、E2E 與港紐是否同日浮動，詳見 TEAM_HANDOFF §1；含安全、部署防護、審查回歸、可追溯、個案授權與讀寫／通知閘門、遷移、語義評估、OIDC、企業信任）
+├── tests/                      # 737 項端到端測試（收集數為穩定口徑；通過／跳過隨 opencc、E2E 與港紐是否同日浮動，詳見 TEAM_HANDOFF §1；含安全、部署防護、審查回歸、可追溯、個案授權與讀寫／通知閘門、遷移、語義評估、OIDC、企業信任）
 ├── TEAM_HANDOFF.md             # 團隊交接説明（現況/歷史線/設計決策/分工）
 └── docs/                       # 架構説明 / 部署指南 / 版本説明 / 評審映射
 ```
