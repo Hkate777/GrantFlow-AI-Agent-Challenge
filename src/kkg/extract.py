@@ -228,9 +228,18 @@ def anomaly_scan(apps: list[Application]) -> list[Finding]:
             budgets.append((app.app_id, amount))
     if len(budgets) < 3:
         return []
-    middle = len(budgets) // 2
-    median = sorted(amount for _, amount in budgets)[middle]
-    mad = sorted(abs(amount - median) for _, amount in budgets)[middle] or 1.0
+
+    def _median(values) -> float:
+        """標準中位數：奇數取正中，偶數取中間兩數平均（舊版一律取上中位，偶數偏大）。"""
+        ordered = sorted(values)
+        n = len(ordered)
+        mid = n // 2
+        return ordered[mid] if n % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+    median = _median(amount for _, amount in budgets)
+    # MAD（絕對偏差中位數）同口徑；or 1.0 保留全同值時 MAD=0 的防除零兜底，
+    # 避免所有預算相同時 0 距離被 5*mad 判成合集體離羣。
+    mad = _median(abs(amount - median) for _, amount in budgets) or 1.0
     return [Finding(
         FindingType.ANOMALY, Severity.WARNING,
         f"申請 {app_id} 預算 {_shown(amount)} 顯著偏離批次中位數 {_shown(median)}，建議人工覆核",

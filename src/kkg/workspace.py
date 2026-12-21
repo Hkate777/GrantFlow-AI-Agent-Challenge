@@ -778,8 +778,18 @@ class Workspace:
             program = self.program(app.program)
             case.update(application=asdict(amended), extracted=self._prepare(amended, program),
                         scores=[], resolution=None, rule_version=program.rule_version)
+            # P4：補件清空評分後，所有非迴避指派一律重置為 declared（須重新提交評分），
+            # 否則個案掛回 pending_scores 但指派仍是 submitted，UI 出現「已提交但待評分」矛盾。
+            # recused（迴避）保持不變——迴避者本就不該再評分。
+            reset = 0
+            for row in case.get("assignments") or []:
+                if row.get("status") != "recused":
+                    row["status"] = "declared"
+                    reset += 1
+            note = (f"評分已清空，需重新提交（{reset} 名評審）。" if reset
+                    else "評分已清空，需重新提交。")
             _event(case, "materials_updated", actor,
-                   f"資料更新，新增或更換 {len(additions)} 份附件。", connection=connection)
+                   f"資料更新，新增或更換 {len(additions)} 份附件；{note}", connection=connection)
 
         return self._edit(case_id, revision, apply, viewer=viewer, grants=grants)
 
