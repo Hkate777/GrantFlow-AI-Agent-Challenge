@@ -161,7 +161,7 @@ class MilestoneRow(Input):
     name: str = Field(max_length=200)
     due: str
     status: Literal["pending", "done"] = "pending"
-    funding_release: StrictFloat = 0  # 里程碑關聯撥款，供台賬合計校驗
+    funding_release: StrictFloat = Field(default=0, ge=0, allow_inf_nan=False)  # 里程碑關聯撥款，供台賬合計校驗；非負且禁 NaN/inf
 
 
 class ReportRow(Input):
@@ -173,8 +173,8 @@ class ReportRow(Input):
 class PaymentRow(Input):
     name: str = Field(max_length=200)
     due: str
-    amount: StrictFloat
-    paid_amount: StrictFloat = 0
+    amount: StrictFloat = Field(ge=0, allow_inf_nan=False)
+    paid_amount: StrictFloat = Field(default=0, ge=0, allow_inf_nan=False)
     paid_at: str = ""
 
 

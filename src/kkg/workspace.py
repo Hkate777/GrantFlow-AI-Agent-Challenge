@@ -8,7 +8,7 @@ import uuid
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import audit, delivery
@@ -954,12 +954,26 @@ class Workspace:
         def apply(case, _batch, connection):
             # P0-11：撥款計劃合計不得超出核准額度（申請表單的 budget）。
             # 分錄級的日期/金額/實付≤計劃校驗由 Disbursement/PeriodicReport 構造完成。
-            scheduled = (sum(Decimal(str(item.amount)) for item in payments) if payments
-                         else sum(Decimal(str(item.funding_release)) for item in milestones))
-            approved = parse_hkd(case["application"]["fields"].get("budget"))
-            if approved is not None and scheduled > Decimal(str(approved)):
-                raise ValueError(
-                    f"撥款計劃合計 HK${scheduled:,.0f} 超出核准額度 HK${approved:,.0f}，請調整分期金額。")
+            # 舊資料若帶 NaN 等贓值，Decimal 比較會拋 InvalidOperation；統一轉 ValueError
+            # 讓端點回 422 而非 500（API 層已用 allow_inf_nan=False 提前攔截正常請求）。
+            try:
+                per_item = ([Decimal(str(item.amount)) for item in payments] if payments
+                            else [Decimal(str(item.funding_release)) for item in milestones])
+                scheduled = sum(per_item, Decimal(0))
+                approved = parse_hkd(case["application"]["fields"].get("budget"))
+                if approved is not None:
+                    cap = Decimal(str(approved))
+                    # 合計校驗擋「正負抵消後看似未超額」；單筆校驗擋「單筆暴衝超核准」。
+                    # 兩者缺一都會讓 -50萬/+80萬 或單筆超額通過，必須並存。
+                    if scheduled > cap:
+                        raise ValueError(
+                            f"撥款計劃合計 HK${scheduled:,.0f} 超出核准額度 HK${approved:,.0f}，請調整分期金額。")
+                    for item_amount in per_item:
+                        if item_amount > cap:
+                            raise ValueError(
+                                f"單筆撥款 HK${item_amount:,.0f} 超出核准額度 HK${approved:,.0f}，請調整分期金額。")
+            except InvalidOperation as exc:
+                raise ValueError("撥款金額須為有限數字，請檢查分期金額。") from exc
             case["project"] = project
             _event(case, "project_updated", actor,
                    f"{len(milestones)} 項里程碑、{len(payments)} 筆付款記錄及 {len(reports)} 份報告。",

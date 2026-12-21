@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import Enum
+from math import isfinite
 from typing import Any, Optional
 import json
 import unicodedata
@@ -115,6 +117,17 @@ class Milestone:
     due: str                 # ISO date
     status: str = "pending"  # pending / done / overdue
     funding_release: float = 0.0
+
+    def __post_init__(self) -> None:
+        # 與 track._amount 同口徑：撥款須為有限非負數。就地實現以免 models→track 循環導入；
+        # 舊資料若含負值或 NaN/inf，構造即失敗，不讓贓值進台賬（API 層另以 422 提前攔截）。
+        error = "里程碑撥款須為有限的非負數字"
+        value = self.funding_release
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(error)
+        amount = Decimal(value) if isinstance(value, int) else Decimal(str(value))
+        if not isfinite(amount) or amount < 0:
+            raise ValueError(error)
 
 
 @dataclass
