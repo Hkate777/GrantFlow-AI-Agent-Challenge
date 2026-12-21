@@ -16,7 +16,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from kkg.semantic_eval import holdout_eval, threshold_sweep  # noqa: E402
+from kkg.semantic_eval import (  # noqa: E402
+    _DEMO_TWIN_PAIRS,
+    holdout_eval,
+    paired_twin_eval,
+    threshold_sweep,
+)
 
 
 def main() -> None:
@@ -24,11 +29,14 @@ def main() -> None:
     ap.add_argument("--threshold", type=float, default=0.55)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--sweep", action="store_true", help="附帶門檻掃描")
+    ap.add_argument("--paired", action="store_true", help="附帶配對孿生評測（演示級孿生語料）")
     args = ap.parse_args()
 
     report = holdout_eval(threshold=args.threshold, seed=args.seed)
     if args.sweep:
         report["threshold_sweep"] = threshold_sweep(seed=args.seed)
+    if args.paired:
+        report["paired_twin"] = paired_twin_eval(_DEMO_TWIN_PAIRS, threshold=args.threshold)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

@@ -115,7 +115,7 @@ python scripts/vault_cli.py verify                         # 驗證口令與完�
 python scripts/vault_cli.py keys                           # 列出可用憑據名稱，不注入環境
 ```
 
-Web 工作台提供 `POST /api/security/scan`（規則注入+敏感值偵測）、`POST /api/security/scan-semantic`（詞彙語義分類器＋可選 `use_llm` 專門模型、附說明）、`POST /api/security/review-output`（輸出審查）、`GET /api/security/vault/status`（密鑰環狀態，僅遮蔽值），均受認證保護。語義層亦已接入 `Pipeline.intake()`，CLI 與網頁共用同一套訊號。`python scripts/eval_semantic.py [--sweep]` 以固定種子切分留出集，輸出精確率、召回率、誤報率與門檻取捨（JSON）；報告如實標明數字來自演示級種子語料，不得當真實性能引用，真實標註集與偏差評估仍待機構提供。測試見 `tests/test_security.py`（19 項）、`tests/test_audit_fixes.py`（11 項審查回歸）、`tests/test_web_traceability.py`（14 項可達性與語義回歸）與 `tests/test_semantic_eval.py`（5 項評估）。
+Web 工作台提供 `POST /api/security/scan`（規則注入+敏感值偵測）、`POST /api/security/scan-semantic`（詞彙語義分類器＋可選 `use_llm` 專門模型、附說明）、`POST /api/security/review-output`（輸出審查）、`GET /api/security/vault/status`（密鑰環狀態，僅遮蔽值），均受認證保護。語義層亦已接入 `Pipeline.intake()`，CLI 與網頁共用同一套訊號。`python scripts/eval_semantic.py [--sweep] [--paired]` 以固定種子切分留出集，輸出精確率、召回率、誤報率與門檻取捨（JSON）；`confidence_intervals` 附 bootstrap 95% 區間（對混淆矩陣重採樣、固定 seed、可重現），`--paired` 附上配對孿生評測（同一份材料僅改寫一句為注入，對照觸發是否來自注入而非主題差異）。兩者**仍為演示級語料**，區間只反映樣本波動敏感度、配對只分離主題偏好，皆不得當真實檢出率／誤報率引用，真實標註集與偏差評估仍待機構提供。測試見 `tests/test_security.py`（19 項）、`tests/test_audit_fixes.py`（11 項審查回歸）、`tests/test_web_traceability.py`（14 項可達性與語義回歸）與 `tests/test_semantic_eval.py`（5 項評估）與 `tests/test_semantic_eval_ci.py`（6 項置信區間／配對孿生回歸）。
 
 
 ## 快速開始
