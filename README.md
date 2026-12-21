@@ -91,6 +91,8 @@ Pipeline 追蹤階段傳入 `region.timezone`；Web/CLI 處理含時區標記的
 >
 > 三層只標記需人工覆核，不自動攔截或放行，不保證攔截所有注入。數字台賬等於信任台賬本身的完整性，且豁免序數與年份，只標記台賬外數字，不宣稱「零幻覺」。掃描與對外輸出閘門與模型無關：MockLLM 不發出請求，但照樣執行。
 
+**等預算隨機基線對照**：`python scripts/eval_guard_baseline.py [--seed 7] [--out output/guard_baseline.json]` 用同一批演示級留出語料、相同評估次數對照三套判定器——①現行規則＋語義分類器、②同數量隨機關鍵詞基線、③純隨機公平硬幣基線（隨機數固定 seed 可重現）。實測現行防護召回 1.00／誤報 0.00，隨機關鍵詞與純隨機基線召回僅約 0.49／0.64，說明規則＋語義層學到了可區分訊號而非單純堆規則。**這是演示級語料上的相對對照，不是真實檢出率**；真實性能仍須以機構標註集重新對照評估。
+
 對外物料統一經 `output_gate.py`：Web 評審包、CLI 評審包、Excel 總表與結果通知都實際呼叫 `ensure_safe_output()`，即使上游拼接出幻覺敏感值也會被佔位符取代；評審包內另附 `gate_report.json` 記錄命中類型與次數。抽取結果不再 `restore()` 回明文，交叉驗證全程使用去識別化視圖，避免敏感值沿 Finding 流入對外物料。私隱正則加入 Luhn 校驗與身份/護照語境要求，時間戳、項目編號與普通證件號不再被誤殺。
 
 私隱加固（`privacy.py`）：
@@ -319,7 +321,8 @@ flowchart LR
 │   ├── check_language.py       # 語言規範檢查（預設警告，--strict 嚴格）
 │   ├── benchmark.py            # 量化基準測試：計劃書「可量化成效」
 │   ├── migrate.py              # P0-08：為舊個案補 program_snapshot（預設試算，--apply 寫入）
-│   ├── eval_semantic.py        # 語義分類器留出集評估（種子語料口徑，json 報告）
+│   ├── eval_semantic.py        # 語義分類器留出集評估（種子語料口徑，含 bootstrap CI 與配對孿生）
+│   ├── eval_guard_baseline.py  # 防護規則等預算隨機基線對照（種子語料相對對照，json 報告）
 │   ├── export_summary.py       # 匯出評審總覽 Excel
 │   ├── vault_cli.py            # 加密密鑰環管理（set/get/list/delete/verify）
 │   └── pitch_demo.py           # 一鍵生成決賽演示全套物料：output/pitch/
