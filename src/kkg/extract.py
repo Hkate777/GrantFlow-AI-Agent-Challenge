@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import unicodedata
 from collections import defaultdict
 from itertools import combinations
 from typing import Any
 
 from . import guard as guard_std
+from .context_graph import GraphContextRetriever, TfidfEmbedder, build_graph
 from .evidence import FIELD_LABELS, Evidence, document_evidence, source_spans
 from .llm import LLM, MockLLM
 from .models import Application, Document, Finding, FindingType, Severity
@@ -26,6 +28,7 @@ _MODEL_PROMPT = (
 
 
 def _model_input(docs: list[Document]) -> tuple[str, dict[tuple[str, str], list[str]]]:
+    """Flat 路徑：按文檔段落平鋪送模（預設，行為逐位元組不變）。"""
     records: list[str] = []
     passages: dict[tuple[str, str], list[str]] = defaultdict(list)
     size = 2
@@ -44,8 +47,34 @@ def _model_input(docs: list[Document]) -> tuple[str, dict[tuple[str, str], list[
     return "[" + ",".join(records) + "]", passages
 
 
+def _model_input_graph(docs: list[Document], *, token_budget: int = _MODEL_INPUT_LIMIT) -> tuple[str, dict[tuple[str, str], list[str]]]:
+    """圖路徑：段落建圖 → 語義種子經圖傳播重排 → 預算內組裝（可選開關）。"""
+    graph = build_graph(docs)
+    retriever = GraphContextRetriever(graph, embedder=TfidfEmbedder())
+    # 以文檔標題與字段標籤作種子查詢，讓交叉證據（同字段／同金額）被帶出。
+    seed = " ".join(doc.name for doc in docs) + " " + " ".join(FIELD_LABELS.values())
+    selected = retriever.retrieve(seed, token_budget=token_budget)
+    records: list[str] = []
+    passages: dict[tuple[str, str], list[str]] = defaultdict(list)
+    size = 2
+    for node in selected:
+        location = (node.doc_name, node.locator)
+        text = node.text[:1_200]
+        record = json.dumps(dict(source=node.doc_name, locator=node.locator, text=text), ensure_ascii=False)
+        size += len(record) + 1
+        if size > _MODEL_INPUT_LIMIT:
+            break
+        records.append(record)
+        passages[location].append(text)
+    return "[" + ",".join(records) + "]", passages
+
+
 def _model_evidence(docs: list[Document], llm: LLM) -> tuple[list[tuple[str, Evidence]], bool]:
-    corpus, passages = _model_input(docs)
+    # 圖傳播上下文組裝：預設關閉（flat 路徑逐位元組不變），GRANTFLOW_CONTEXT_GRAPH=1 開啟。
+    if os.environ.get("GRANTFLOW_CONTEXT_GRAPH", "").strip() == "1":
+        corpus, passages = _model_input_graph(docs)
+    else:
+        corpus, passages = _model_input(docs)
     if not passages:
         return [], False
     # 安全護欄：system 附加最高優先的隔離宣告；不可信申請內容明確包裹，

@@ -237,6 +237,7 @@ python cli.py --region CN    # 中國內地（簡體，個人信息保護法／�
 | `GRANTFLOW_LOGIN_TIMEZONE` | 「非辦公時段」風險加分按哪個 IANA 時區判定（如 `Asia/Hong_Kong`）；預設空值＝伺服器本地時區，伺服器在境外／UTC 時建議覆蓋 | 空 |
 | `GRANTFLOW_GEOIP_DB` | 可選離線 GeoIP 庫路徑；缺失時地點粗判（loopback=local／私網=private／公網前綴），不裝庫也能跑 | 空 |
 | `GRANTFLOW_IP_BLACKLIST` | 可選 IP／CIDR 黑名單（逗號分隔），命中在風險評分加 50 分並寫審計 | 空 |
+| `GRANTFLOW_CONTEXT_GRAPH` | 設為 `1` 啟用圖傳播上下文組裝（段落建圖＋語義種子傳播＋預算內組裝）；預設 `0`／未設走 flat 平鋪路徑，行為逐位元組不變，可一鍵回退 | `0` |
 
 防護要點：
 
@@ -281,7 +282,8 @@ flowchart LR
 ├── data/demo/                  # 3 份示範申請（含異常用例）+ 評審評分
 ├── src/kkg/                    # 核心包
 │   ├── ingest.py               # 多格式文檔攝取（可選依賴、優雅降級）
-│   ├── extract.py              # LLM 抽取 + 交叉驗證 + 異常檢測
+│   ├── extract.py              # LLM 抽取 + 交叉驗證 + 異常檢測（可選圖路徑）
+│   ├── context_graph.py        # 圖傳播上下文組裝（段落建圖/種子傳播/預算裁剪，預設關）
 │   ├── evidence.py             # 欄位原文位置佐證（出處行號/引文）+ HKD 金額解析
 │   ├── money.py                # 港幣金額嚴格解析與格式化
 │   ├── check.py                # 完整性/格式/資格/利益衝突/查重 + 地區審查
