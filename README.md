@@ -391,4 +391,10 @@ python scripts/pitch_demo.py    # 一鍵生成全套決賽物料（含 8 分鐘�
 
 ---
 
+## 生成式 AI 使用聲明
+
+- 本專案由 KK_Garden 團隊**藉助生成式 AI 工具輔助編寫與校對**，所有產出均經團隊審閱、自動化測試驗證，並由團隊承擔最終責任。
+- 聲明如實記錄工具、代表性提示、AI 原始輸出與四個關鍵修正（PII 佔位符字母化、繁簡／異體字遮蔽、OIDC 簽名驗證、審計哈希鏈），不含未經實測的性能宣稱。
+- 詳情見 [`docs/GENAI_USAGE.md`](docs/GENAI_USAGE.md)；系統**運行時**的 LLM 呼叫屬產品功能，見 `docs/architecture.md`。
+
 License: MIT · Team: KK_Garden
