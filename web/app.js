@@ -280,7 +280,11 @@ async function api(path, options = {}) {
   const headers = { Accept: "application/json", ...options.headers };
   if (location.protocol === "https:") headers["X-GrantFlow-Auth"] = "bearer";
   const token = sessionToken();
-  if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`;
+    // 反向代理可能覆寫 Authorization；另帶自訂頭供後端同源辨識（仍須有效會話）。
+    headers["X-GrantFlow-Token"] = token;
+  }
   const method = (options.method || "GET").toUpperCase();
   if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
     const csrf = readCookie("grantflow_csrf");
@@ -2122,7 +2126,10 @@ async function renderAuditChain() {
 async function downloadAuditExport(afterSeq, limit) {
   const headers = { Accept: "application/x-ndjson" };
   const token = sessionToken();
-  if (token) headers.Authorization = "Bearer " + token;
+  if (token) {
+    headers.Authorization = "Bearer " + token;
+    headers["X-GrantFlow-Token"] = token;
+  }
   let response;
   try {
     response = await fetch("/api/audit/export?after_seq=" + encodeURIComponent(afterSeq)

@@ -621,6 +621,9 @@ def _auth_guard(request: Request) -> Identity:
 
     - 公開路徑直接放行（匿名身份），其餘一律要求已認證身份；
     - Cookie 會話優先，失敗才看 Authorization（Bearer 會話 → Basic 憑據）；
+    - 反向代理可能注入／覆寫 Authorization，故同源前端可另以 ``X-GrantFlow-Token``
+      攜帶同一個 Bearer 令牌；此頭優先於 Authorization，仍須完整會話校驗，
+      且無效時直接 401、不回退，避免放寬任何權限；
     - Cookie 認證的寫入請求必須帶 ``X-CSRF-Token`` 且與 ``grantflow_csrf``
       常數時間相等（OIDC 回調為 GET，天然豁免）；Basic/Bearer 豁免；
     - 遠端模式的本地口令登入預設關閉（``GRANTFLOW_ALLOW_LOCAL_LOGIN=1`` 才開）；
@@ -639,7 +642,11 @@ def _auth_guard(request: Request) -> Identity:
     identity = _cookie_identity(request)
     kind = "cookie" if identity is not None else ""
     if identity is None:
-        authorization = request.headers.get("authorization")
+        # 反向代理（HTTPS 閘道）可能為自身訪問控制覆寫 Authorization；
+        # 自訂頭攜帶同一個 Bearer 令牌時優先採用，仍走完整 identity_from_header。
+        proxy_token = request.headers.get("x-grantflow-token")
+        authorization = (f"Bearer {proxy_token}" if proxy_token
+                         else request.headers.get("authorization"))
         try:
             identity = request.app.state.auth.identity_from_header(authorization)
         except AccountDisabled as exc:
