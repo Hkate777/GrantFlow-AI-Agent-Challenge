@@ -144,7 +144,7 @@ python scripts/migrate_enterprise.py --db output/grantflow.sqlite3 --verify
 
 | 項目 | 結果 | 備註 |
 |---|---|---|
-| `python3.11 -m pytest tests -q` | **收集 771**（現況）；來源：2026-12-21 改造四筆（bootstrap CI／等預算基線／圖傳播上下文／GENAI_USAGE）後新增 16 項（737 → 753），當日再修金額校驗與語義口徑新增 13 項（753 → 766），反向代理相容（X-GrantFlow-Token）新增 5 項（766 → 771）；歷史實測：跨日時段裝 opencc 728 passed + 2 skipped，同日時段 726 + 4，缺 opencc 再減 2 | 2026-12-18 歷史實測（基準 `6306625`），跳過浮動來源：E2E 默認跳過、opencc 契約、港紐同日時區測試；跳過浮動來源見 TEAM_HANDOFF §1（E2E、opencc 契約、港紐同日時區測試）；OIDC 測試的 3.11 語法錯誤已修復並全數納入 |
+| `python3.11 -m pytest tests -q` | **收集 775**（現況）；來源：2026-12-21 改造四筆（bootstrap CI／等預算基線／圖傳播上下文／GENAI_USAGE）後新增 16 項（737 → 753），當日再修金額校驗與語義口徑新增 13 項（753 → 766），反向代理相容（X-GrantFlow-Token）新增 5 項（歷史 766 → 771），遠端模式登入同時簽發 Cookie 會話新增 4 項（歷史 771 → 775）；歷史實測：跨日時段裝 opencc 728 passed + 2 skipped，同日時段 726 + 4，缺 opencc 再減 2 | 2026-12-18 歷史實測（基準 `6306625`），跳過浮動來源：E2E 默認跳過、opencc 契約、港紐同日時區測試；跳過浮動來源見 TEAM_HANDOFF §1（E2E、opencc 契約、港紐同日時區測試）；OIDC 測試的 3.11 語法錯誤已修復並全數納入 |
 | 審計鏈 | 43 passed | 篡改、seal、並發、黃金向量、UTC 時刻 |
 | 計劃授權 | 53 passed | 跨計劃矩陣、角色白名單、重啟不復活 |
 | OIDC | 81 passed | 假 IdP、RS/ES/HS、iss 尾斜線、azp、HTTPS、PKCE |

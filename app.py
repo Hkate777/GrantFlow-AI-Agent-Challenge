@@ -2263,9 +2263,24 @@ def create_app(database: str | Path | None = None, configs: Path | None = None,
                                 ip_hash, region, previous)
         token = auth_store.create_session(identity, ip_hash=ip_hash, region=region)
         from kkg.auth import SESSION_TTL_HOURS
-        return {"token": token, "account_id": identity.account_id,
-                "display_name": identity.display_name, "role": identity.role,
-                "expires_in_hours": SESSION_TTL_HOURS}
+        response = JSONResponse({
+            "token": token, "account_id": identity.account_id,
+            "display_name": identity.display_name, "role": identity.role,
+            "expires_in_hours": SESSION_TTL_HOURS})
+        if api.state.runtime.remote_access:
+            # 反向代理可能覆寫 Authorization 或剝離自訂頭；遠端模式額外簽發既有
+            # Cookie 會話（寫操作仍須 CSRF 雙提交），前端無須改動即可維持登入態。
+            web_session = api.state.sessions.create(
+                identity.account_id, ip_hash=ip_hash, region=region)
+            max_age = int(DEFAULT_TTL_HOURS * 3600)
+            response.set_cookie(SESSION_COOKIE, web_session["token"],
+                                max_age=max_age, httponly=True,
+                                samesite="none", secure=secure_cookies, path="/")
+            response.set_cookie(CSRF_COOKIE, web_session["csrf"],
+                                max_age=max_age, httponly=False,
+                                samesite="none", secure=secure_cookies, path="/")
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     def _issue_login_challenge(request: Request, account_id: str, display_name: str, *,
                                ip_hash: str, region: str, decision: dict, note: str):
